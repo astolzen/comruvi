@@ -30,9 +30,9 @@ powershell -ExecutionPolicy Bypass -File .\installer\pack-windows.ps1
 **MSI:** `dist/comruvi-<version>-windows-x64.msi`
 
 ```powershell
-msiexec /i dist\comruvi-0.1.4-windows-x64.msi
+msiexec /i dist\comruvi-0.1.5-windows-x64.msi
 # quiet, keep existing config/parsers:
-msiexec /i dist\comruvi-0.1.4-windows-x64.msi CONFLICTACTION=Keep /qn
+msiexec /i dist\comruvi-0.1.5-windows-x64.msi CONFLICTACTION=Keep /qn
 ```
 
 The installer shows a beta warning (Next/Cancel), then a single **AGPL-3.0**
@@ -123,7 +123,7 @@ Supported input formats in this beta release are PNG, JPG, and JPEG.
 
 comruvi creates a readable TOML configuration at
 `~/.config/comruvi/config.toml` (on Windows, `%USERPROFILE%\.config\comruvi\config.toml`).
-It records `version = 0.11`, the last opened folder, `parserdir` (directory of
+It records `version = 0.15`, the last opened folder, `parserdir` (directory of
 translator files), `metadata` / `metadata_db` / `thumbnails` /
 `thumbnail_folder` (see below), and up to ten favorites as `quick0` through
 `quick9`; unused quick keys are omitted. It also writes the reserved future
@@ -193,11 +193,12 @@ Comruvi is an independed project and not affiliated with ComfyUI. It does neithe
 
 ## Current status
 
-**0.1.4 beta.** MSI beta warning is Next/Cancel (one AGPL accept); About/installer
-binaries match `VERSION`. Also: faster deep/network folder navigation; extended
-JPEG XMP/EXIF in Full meta and volltext `search_blob`.
-Also: folder tree, favorites, thumbnails/filmstrip, live folder watching,
-Shift+drag to ComfyUI, central SQLite metadata / central thumbnails (or sidecars),
-modular translators (ComfyUI + EXIF photo + Digikam example + k2regional),
-orientation keys **2**/**3**, Config dialog, Filter, MSI installer. See
+**0.1.5 beta.** Left sidepanel width fix (Folders column shrinks with long names).
+Also: MSI beta warning Next/Cancel (one AGPL accept); About/installer binaries
+match `VERSION`; faster deep/network folder navigation; extended JPEG XMP/EXIF
+in Full meta and volltext `search_blob`. Also: folder tree, favorites,
+thumbnails/filmstrip, live folder watching, Shift+drag to ComfyUI, central
+SQLite metadata / central thumbnails (or sidecars), modular translators
+(ComfyUI + EXIF photo + Digikam example + k2regional), orientation keys
+**2**/**3**, Config dialog, Filter, MSI installer. See
 [CHANGELOG.md](CHANGELOG.md).

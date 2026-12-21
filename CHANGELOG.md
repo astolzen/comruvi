@@ -4,6 +4,20 @@ All notable changes to comruvi (ComfyUI Rust Viewer) are documented here.
 
 ## Unreleased
 
+## 0.1.5-beta — 2026-12-21
+
+### Fixed
+
+- Left sidepanel width fix: Folders panel can shrink again when the current
+  directory has very long names — panel width is locked like the Info column,
+  and tree/favorite labels truncate instead of forcing the min width via
+  `TextWrapMode::Extend`.
+
+### Changed
+
+- Config writes `version = 0.15`.
+
+
 ## 0.1.4-beta — 2026-11-18
 
 ### Fixed

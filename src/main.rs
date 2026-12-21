@@ -1447,7 +1447,18 @@ impl eframe::App for App {
         if self.show_tree {
             let root = self.tree_root.clone();
             let mut changed = false;
-            egui::SidePanel::left("folders").resizable(true).default_width(210.0).show(ctx, |ui| {
+            egui::SidePanel::left("folders")
+                .resizable(true)
+                .default_width(210.0)
+                // Long folder names must not set the panel min width (same idea as Info).
+                .width_range(120.0..=480.0)
+                .show(ctx, |ui| {
+                // Lock layout width so child widgets cannot expand the side panel.
+                let panel_w = ui.available_width();
+                ui.set_width(panel_w);
+                ui.set_max_width(panel_w);
+                // Horizontal rows default to Extend; truncate so names never widen the panel.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 ui.heading("Folders");
                 // Reserve a fixed favorites block so the tree ScrollArea owns its
                 // hover rect (otherwise the unbounded favorites scroller steals the wheel).
@@ -1484,13 +1495,34 @@ impl eframe::App for App {
                         let favorites = self.config.favorites.clone();
                         for (index, favorite) in favorites.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                let name = favorite.file_name().unwrap_or_else(|| favorite.as_os_str()).to_string_lossy();
-                                if ui.selectable_label(self.folder == *favorite, name).clicked() {
-                                    self.tree_root = favorite.clone();
-                                    self.folder = favorite.clone();
-                                    self.folder_open.insert(favorite.clone(), true);
-                                    changed = true;
-                                }
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                let close_w = ui.spacing().interact_size.y.min(22.0);
+                                let name_w = (ui.available_width()
+                                    - close_w
+                                    - ui.spacing().item_spacing.x)
+                                    .max(40.0);
+                                let name = favorite
+                                    .file_name()
+                                    .unwrap_or_else(|| favorite.as_os_str())
+                                    .to_string_lossy();
+                                // Fixed-width slot so Truncate sees a real width; close stays visible.
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(name_w, ui.spacing().interact_size.y),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.style_mut().wrap_mode =
+                                            Some(egui::TextWrapMode::Truncate);
+                                        if ui
+                                            .selectable_label(self.folder == *favorite, name)
+                                            .clicked()
+                                        {
+                                            self.tree_root = favorite.clone();
+                                            self.folder = favorite.clone();
+                                            self.folder_open.insert(favorite.clone(), true);
+                                            changed = true;
+                                        }
+                                    },
+                                );
                                 if ui_icons::icon_button(ui, ui_icons::Icon::Close)
                                     .on_hover_text("Remove favorite")
                                     .clicked()
@@ -1553,6 +1585,9 @@ fn folder_tree(ui: &mut egui::Ui, app: &mut App, dir: &Path, changed: &mut bool)
     };
 
     ui.horizontal(|ui| {
+        // Keep Truncate even if a parent ScrollArea resets wrap_mode; Extend would
+        // make long names dictate the SidePanel width and block shrinking.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         if has_children {
             let chevron = if open { ui_icons::Icon::ChevronDown } else { ui_icons::Icon::ChevronRight };
             if ui_icons::icon_button(ui, chevron).clicked() {
