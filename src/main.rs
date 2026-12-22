@@ -6,9 +6,15 @@ mod meta_store;
 mod ui_icons;
 mod jpeg_thumb;
 mod xmp_jpeg;
+mod thumbnail_cache;
+mod latest_worker;
+#[cfg(test)]
+mod test_fixtures;
+#[cfg(test)]
+mod baseline;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -16,18 +22,19 @@ use std::{
         mpsc::{self, Receiver},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
 use arboard::Clipboard;
 use eframe::egui::{self, ColorImage, Context as EguiContext, Image, ScrollArea, TextureHandle, TextureOptions, Vec2};
-use meta_parsers::{default_parser_dir, load_parsers, read_metadata, Metadata, ParserConfig};
+use meta_parsers::{default_parser_dir, is_workflow_key, load_parsers, png_text_chunks, read_metadata, Metadata, ParserConfig};
 use meta_store::{
     default_metadata_db_path, default_thumbnail_folder, thumbnail_path_for,
     thumbnail_path_for_stamp, MetaStore, MetadataMode, ThumbnailMode,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use latest_worker::{Cancellation, LatestWorker};
 
 const THUMB_SIZE: u32 = 160;
 /// From repo-root `VERSION` via `build.rs` (not `CARGO_PKG_VERSION`).
@@ -75,7 +82,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             start_open_request_watcher(cc.egui_ctx.clone());
-            Ok(Box::new(App::new(launch, instance)))
+            Ok(Box::new(App::new(launch, instance, cc.egui_ctx.clone())))
         }),
     )
 }
@@ -182,32 +189,69 @@ fn app_icon_arc() -> std::sync::Arc<egui::IconData> {
     .clone()
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     path: PathBuf,
     name: String,
-    /// From DirEntry metadata at scan time (avoids re-stat on network shares).
+    /// Full precision for detecting changes, without changing existing cache keys.
+    modified: Option<SystemTime>,
     mtime: u64,
     size: u64,
+}
+
+fn changed_image_paths(previous: &[Entry], current: &[Entry]) -> BTreeSet<PathBuf> {
+    let previous: BTreeMap<_, _> = previous.iter().map(|entry| (&entry.path, entry)).collect();
+    current.iter().filter_map(|entry| {
+        let old = previous.get(&entry.path)?;
+        (old.modified != entry.modified || old.size != entry.size).then(|| entry.path.clone())
+    }).collect()
+}
+
+struct FolderUpdate {
+    entries: Vec<Entry>,
+    changed: BTreeSet<PathBuf>,
+    removed: BTreeSet<PathBuf>,
+}
+
+struct Selection {
+    path: PathBuf,
+    index: usize,
+}
+
+impl Selection {
+    fn index_in(&self, entries: &[Entry]) -> Option<usize> {
+        entries.iter().position(|entry| entry.path == self.path)
+    }
 }
 
 struct App {
     folder: PathBuf, tree_root: PathBuf,
     /// All images in the folder (unfiltered).
-    all_entries: Vec<Entry>,
+    all_entries: Arc<Vec<Entry>>,
     /// Visible images after the active view filter.
-    entries: Vec<Entry>,
-    selected: Option<usize>, mode: Mode,
+    entries: Arc<Vec<Entry>>,
+    folder_scan: LatestWorker<Result<Option<FolderUpdate>>>,
+    tree_scan: LatestWorker<(PathBuf, Vec<PathBuf>)>,
+    filter_worker: LatestWorker<Vec<Entry>>,
+    filter_due: Option<Instant>,
+    filter_fallback: bool,
+    selected: Option<Selection>, mode: Mode,
     show_tree: bool, show_info: bool, show_full_meta: bool,
     viewer_open: bool, about_open: bool, config_open: bool,
-    thumb_textures: BTreeMap<PathBuf, TextureHandle>,
+    thumb_cache: thumbnail_cache::ThumbnailCache,
+    /// Replaced sources whose old on-disk thumbnail must not be shown.
+    stale_thumbnails: BTreeSet<PathBuf>,
+    /// Rebuild replaced sources even if their second-resolution metadata keys match.
+    metadata_refresh_paths: BTreeSet<PathBuf>,
     image_texture: Option<TextureHandle>, about_icon: Option<TextureHandle>,
+    preview_worker: LatestWorker<Result<ColorImage>>,
+    preview_requested: bool,
+    preview_error: Option<String>,
+    selection_meta_worker: LatestWorker<Metadata>,
     metadata: Metadata, notice: Option<String>, config: Config,
     parsers: Vec<ParserConfig>,
     /// Last laid-out thumbnail grid column count (for Up/Down row navigation).
     thumb_columns: usize,
-    /// Cap synchronous thumb→texture loads per frame so the UI stays responsive.
-    thumb_loads_left: usize,
     /// Cached subdirectory listings for the folder tree (path → children).
     folder_children: BTreeMap<PathBuf, Vec<PathBuf>>,
     /// Manual expand/collapse overrides for tree nodes (true=open, false=closed).
@@ -268,12 +312,59 @@ impl ViewFilter {
         self.active_lora = None;
     }
 }
+struct ImageJobFailure {
+    path: PathBuf,
+    error: anyhow::Error,
+}
+
 struct BackgroundJob {
-    receiver: Receiver<bool>,
+    receiver: Receiver<std::result::Result<PathBuf, ImageJobFailure>>,
     completed: usize,
+    failed: usize,
+    first_failure: Option<ImageJobFailure>,
     total: usize,
     generation: u64,
     cancel: Arc<AtomicBool>,
+}
+
+impl BackgroundJob {
+    /// Drain available results and report whether the batch has stopped.
+    fn poll_finished(&mut self, mut on_success: impl FnMut(PathBuf)) -> bool {
+        loop {
+            match self.receiver.try_recv() {
+                Ok(result) => {
+                    self.completed += 1;
+                    match result {
+                        Ok(path) => on_success(path),
+                        Err(failure) => {
+                            self.failed += 1;
+                            self.first_failure.get_or_insert(failure);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return true,
+                Err(mpsc::TryRecvError::Empty) => {
+                    return self.completed >= self.total || self.cancel.load(Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn summary(&self, label: &str) -> String {
+        let succeeded = self.completed - self.failed;
+        let unfinished = self.total.saturating_sub(self.completed);
+        if self.failed == 0 && unfinished == 0 {
+            return format!("{label} finished ({succeeded} images).");
+        }
+        let mut summary = format!("{label} stopped: {succeeded} updated, {} failed", self.failed);
+        if unfinished != 0 {
+            summary.push_str(&format!(", {unfinished} unfinished (worker stopped early)"));
+        }
+        if let Some(failure) = &self.first_failure {
+            summary.push_str(&format!(". First error: {}: {:#}", failure.path.display(), failure.error));
+        }
+        summary
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -401,7 +492,7 @@ impl Config {
 }
 
 impl App {
-    fn new(launch: LaunchRequest, instance: single_instance::SingleInstance) -> Self {
+    fn new(launch: LaunchRequest, instance: single_instance::SingleInstance, ctx: EguiContext) -> Self {
         let config = Config::load();
         // Drop a stale hand-off from a previous crash so we do not reopen it cold.
         let _ = fs::remove_file(open_request_path());
@@ -443,24 +534,30 @@ impl App {
         };
         let mut app = Self {
             tree_root: folder.clone(), folder,
-            all_entries: vec![], entries: vec![], selected: None, mode: Mode::Thumbnails,
+            all_entries: Arc::default(), entries: Arc::default(), selected: None, mode: Mode::Thumbnails,
+            folder_scan: LatestWorker::new(ctx.clone()), tree_scan: LatestWorker::new(ctx.clone()),
+            filter_worker: LatestWorker::new(ctx.clone()), filter_due: None, filter_fallback: false,
+            preview_worker: LatestWorker::new(ctx.clone()), preview_requested: false, preview_error: None,
+            selection_meta_worker: LatestWorker::new(ctx.clone()),
             show_tree: true, show_info: true, show_full_meta: false,
             viewer_open: false, about_open: false, config_open: false,
-            thumb_textures: BTreeMap::new(),
+            thumb_cache: thumbnail_cache::ThumbnailCache::new(ctx),
+            stale_thumbnails: BTreeSet::new(), metadata_refresh_paths: BTreeSet::new(),
             image_texture: None, about_icon: None, metadata: Metadata::default(), notice, config, parsers,
-            thumb_columns: 1, thumb_loads_left: 0, folder_children: BTreeMap::new(), folder_open: BTreeMap::new(),
+            thumb_columns: 1, folder_children: BTreeMap::new(), folder_open: BTreeMap::new(),
             thumbnail_job: None, metadata_job: None, cache_check_job: None,
             film_view: ViewTransform::default(), viewer_view: ViewTransform::default(),
             pending_file_drag: None, scroll_selection_into_view: false,
             folder_watcher: None, folder_events: None, watched_folder: None, folder_dirty_since: None,
             _instance: instance,
-            pending_external_open,
+            pending_external_open: None,
             view_filter: ViewFilter::default(),
             job_generation: Arc::new(AtomicU64::new(0)),
             meta_store,
             config_draft: None,
         };
         app.load_folder();
+        app.pending_external_open = pending_external_open;
         // Create/update the config on first launch as well, so every documented
         // placeholder has a stable default value.
         app.remember_folder();
@@ -496,26 +593,19 @@ impl App {
             self.remember_folder();
         }
         self.mode = Mode::Thumbnails;
+        if self.folder_scan.is_busy() {
+            self.pending_external_open = Some(path);
+            return;
+        }
         // Shell opens should show the image even if a view filter would hide it.
         if self.view_filter.is_active()
-            && !self
-                .entries
-                .iter()
-                .any(|entry| paths_equal(&entry.path, &path))
-            && self
-                .all_entries
-                .iter()
-                .any(|entry| paths_equal(&entry.path, &path))
+            && (self.filter_due.is_some() || self.filter_worker.is_busy() || find_entry(&self.entries, &path).is_none())
+            && find_entry(&self.all_entries, &path).is_some()
         {
             self.reset_view_filter(ctx);
         }
-        if let Some(index) = self.entries.iter().position(|entry| paths_equal(&entry.path, &path)) {
-            if self.selected != Some(index) {
-                self.select(index, ctx);
-            } else if self.image_texture.is_none() {
-                self.selected = None;
-                self.select(index, ctx);
-            }
+        if let Some(index) = find_entry(&self.entries, &path) {
+            self.select(index, ctx);
             self.viewer_open = true;
             self.viewer_view.reset();
             self.scroll_selection_into_view = true;
@@ -526,11 +616,13 @@ impl App {
     }
 
     fn poll_open_requests(&mut self, ctx: &EguiContext) {
-        if let Some(path) = self.pending_external_open.take() {
-            self.open_external_path(path, ctx);
-        }
         if let Some(path) = take_open_request() {
+            self.pending_external_open = None;
             self.open_external_path(path, ctx);
+        } else if !self.folder_scan.is_busy() {
+            if let Some(path) = self.pending_external_open.take() {
+                self.open_external_path(path, ctx);
+            }
         }
     }
 
@@ -540,22 +632,46 @@ impl App {
         self.cancel_background_jobs();
         // Keep ancestor tree listings warm on network shares; only refresh this folder.
         self.folder_children.remove(&self.folder);
-        self.all_entries.clear();
-        self.entries.clear();
+        self.all_entries = Arc::default();
+        self.entries = Arc::default();
         self.selected = None;
-        self.image_texture = None;
-        self.thumb_textures.clear();
+        self.invalidate_preview();
+        self.selection_meta_worker.cancel();
         self.metadata = Metadata::default();
-        self.all_entries = scan_images(&self.folder);
-        self.apply_view_filter(None);
+        self.thumb_cache.clear();
+        self.stale_thumbnails.clear();
+        self.metadata_refresh_paths.clear();
+        self.pending_external_open = None;
+        self.filter_due = None;
+        self.filter_fallback = false;
+        self.filter_worker.cancel();
+        self.tree_scan.cancel();
+        self.start_folder_scan();
         self.watched_folder = None; // recreate watcher for the new folder on next frame
         self.folder_dirty_since = None;
         // Drain any pending watch events from the previous folder.
         if let Some(receiver) = &self.folder_events {
             while receiver.try_recv().is_ok() {}
         }
-        // Do not stat every image on the UI thread — background cache check starts jobs.
-        self.start_cache_check(CacheCheckKind::Thumbs);
+    }
+
+    fn start_folder_scan(&mut self) {
+        let folder = self.folder.clone();
+        let previous = Arc::clone(&self.all_entries);
+        self.folder_scan.submit(move |cancel| {
+            let entries = scan_images(&folder, cancel)?;
+            if cancel.is_cancelled() || entries == *previous {
+                return Ok(None);
+            }
+            let changed = changed_image_paths(&previous, &entries);
+            let removed = if previous.is_empty() {
+                BTreeSet::new()
+            } else {
+                let current: BTreeSet<_> = entries.iter().map(|entry| &entry.path).collect();
+                previous.iter().filter(|entry| !current.contains(&entry.path)).map(|entry| entry.path.clone()).collect()
+            };
+            Ok(Some(FolderUpdate { entries, changed, removed }))
+        });
     }
 
     fn cancel_background_jobs(&mut self) {
@@ -574,82 +690,129 @@ impl App {
         self.job_generation.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Rescan the current folder without wiping selection or cached thumbnails.
-    fn refresh_entries(&mut self, ctx: &EguiContext) {
+    /// Install a rescan without wiping unchanged selections or cached thumbnails.
+    fn refresh_entries(&mut self, update: FolderUpdate, ctx: &EguiContext) {
+        let FolderUpdate { entries: new_entries, changed, removed } = update;
         let selected_path = self.selected_path();
-        let new_entries = scan_images(&self.folder);
-        if new_entries.len() == self.all_entries.len()
-            && new_entries
-                .iter()
-                .zip(self.all_entries.iter())
-                .all(|(a, b)| a.path == b.path)
-        {
-            return;
+        self.thumb_cache.retain(|path| !removed.contains(path) && !changed.contains(path));
+        self.stale_thumbnails.retain(|path| !removed.contains(path));
+        self.metadata_refresh_paths.retain(|path| !removed.contains(path));
+        self.stale_thumbnails.extend(changed.iter().cloned());
+        self.metadata_refresh_paths.extend(changed.iter().cloned());
+        if self.view_filter.is_active() && !self.entries.is_empty() {
+            let visible = self.entries.iter().map(|entry| &entry.path).collect::<BTreeSet<_>>();
+            let provisional = new_entries.iter().filter(|entry| visible.contains(&entry.path)).cloned().collect();
+            self.install_entries(Arc::new(provisional), None);
         }
-        let keep: std::collections::BTreeSet<_> = new_entries.iter().map(|e| e.path.clone()).collect();
-        self.thumb_textures.retain(|path, _| keep.contains(path));
-        self.all_entries = new_entries;
-        self.apply_view_filter(Some(ctx));
-        if let Some(path) = selected_path {
-            if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
-                self.selected = Some(index);
-            } else {
-                self.selected = None;
-                self.image_texture = None;
-                self.metadata = Metadata::default();
-            }
+        self.all_entries = Arc::new(new_entries);
+        self.apply_view_filter(None);
+        if selected_path.as_ref().is_some_and(|path| changed.contains(path)) && self.selected.is_some() {
+            self.refresh_selection_metadata();
+            self.invalidate_preview();
         }
-        self.folder_children.remove(&self.folder);
         self.start_cache_check(CacheCheckKind::Thumbs);
         ctx.request_repaint();
     }
 
     fn apply_view_filter(&mut self, ctx: Option<&EguiContext>) {
-        let selected_path = self.selected_path();
+        self.filter_worker.cancel();
+        // Automatic refreshes during typing use the already scheduled filter.
+        if ctx.is_none() && self.filter_due.is_some() {
+            return;
+        }
+        self.filter_due = None;
+        self.filter_fallback |= ctx.is_some();
+        if !self.view_filter.is_active() {
+            self.filter_fallback = false;
+            self.install_entries(Arc::clone(&self.all_entries), ctx);
+            return;
+        }
         let needle = self.view_filter.volltext.trim().to_ascii_lowercase();
         let active_lora = self.view_filter.active_lora.clone();
         let store = Arc::clone(&self.meta_store);
-        self.entries = self
-            .all_entries
-            .iter()
-            .filter(|entry| {
-                if !needle.is_empty()
-                    && !store.matches_volltext(&entry.path, &entry.name, &needle)
-                {
-                    return false;
+        let entries = Arc::clone(&self.all_entries);
+        self.filter_worker.submit(move |cancel| {
+            let mut matches = Vec::new();
+            for entry in entries.iter() {
+                if cancel.is_cancelled() {
+                    break;
                 }
-                if let Some(lora) = &active_lora {
-                    if !store.has_active_lora(&entry.path, lora) {
-                        return false;
+                if store.matches_filters(&entry.path, &entry.name, (entry.mtime, entry.size), &needle, active_lora.as_deref()) {
+                    matches.push(entry.clone());
+                }
+            }
+            matches
+        });
+    }
+
+    fn queue_text_filter(&mut self, ctx: &EguiContext) {
+        if !self.view_filter.is_active() {
+            self.apply_view_filter(Some(ctx));
+            return;
+        }
+        let delay = Duration::from_millis(180);
+        self.filter_worker.cancel();
+        self.filter_due = Some(Instant::now() + delay);
+        ctx.request_repaint_after(delay);
+    }
+
+    fn poll_browse_workers(&mut self, ctx: &EguiContext) {
+        if let Some(result) = self.folder_scan.take_result() {
+            self.folder_children.remove(&self.folder);
+            self.tree_scan.cancel();
+            match result {
+                Ok(Some(update)) => self.refresh_entries(update, ctx),
+                Ok(None) => {},
+                Err(error) => self.notice = Some(format!("Could not scan {}: {error:#}", self.folder.display())),
+            }
+        }
+        if let Some((folder, children)) = self.tree_scan.take_result() {
+            self.folder_children.insert(folder, children);
+        }
+        if let Some(due) = self.filter_due {
+            let remaining = due.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.apply_view_filter(Some(ctx));
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
+        if let Some(entries) = self.filter_worker.take_result() {
+            let fallback = std::mem::take(&mut self.filter_fallback);
+            self.install_entries(Arc::new(entries), fallback.then_some(ctx));
+        }
+        if let Some(metadata) = self.selection_meta_worker.take_result() {
+            self.metadata = metadata;
+        }
+        if let Some(image) = self.preview_worker.take_result() {
+            match image {
+                Ok(image) => {
+                    let limit = ctx.input(|input| input.max_texture_side);
+                    if image.size.iter().any(|&side| side > limit) {
+                        self.preview_error = Some(format!("Image exceeds the graphics device's {limit}px texture limit."));
+                    } else {
+                        self.image_texture = Some(ctx.load_texture("full-image", image, TextureOptions::default()));
                     }
                 }
-                true
-            })
-            .cloned()
-            .collect();
-        if let Some(path) = selected_path {
-            if let Some(index) = self
-                .entries
-                .iter()
-                .position(|entry| paths_equal(&entry.path, &path))
-            {
-                self.selected = Some(index);
-            } else if let Some(ctx) = ctx {
-                if self.entries.is_empty() {
-                    self.selected = None;
-                    self.image_texture = None;
-                    self.metadata = Metadata::default();
-                    self.viewer_open = false;
-                } else {
-                    self.select(0, ctx);
-                }
+                Err(error) => self.preview_error = Some(format!("Could not load image: {error:#}")),
+            }
+        }
+    }
+
+    fn install_entries(&mut self, entries: Arc<Vec<Entry>>, ctx: Option<&EguiContext>) {
+        self.entries = entries;
+        if let Some(selected) = &mut self.selected {
+            if let Some(index) = selected.index_in(&self.entries) {
+                selected.index = index;
+            } else if let Some(ctx) = ctx.filter(|_| !self.entries.is_empty()) {
+                self.select(0, ctx);
             } else {
                 self.selected = None;
-                self.image_texture = None;
+                self.invalidate_preview();
+                self.selection_meta_worker.cancel();
                 self.metadata = Metadata::default();
+                self.viewer_open = false;
             }
-        } else if self.selected.is_some() && self.selected.map(|i| i >= self.entries.len()).unwrap_or(false) {
-            self.selected = None;
         }
     }
 
@@ -691,140 +854,131 @@ impl App {
     }
 
     fn poll_folder_changes(&mut self, ctx: &EguiContext) {
-        // While our own thumbnail/metadata workers run, their creates under
-        // `.thumbnails` / `.metadata` (and parent-dir noise on Windows) would
-        // otherwise trigger refresh_entries and fight the jobs — sometimes
-        // leaving the UI with an empty image list until restart.
-        let jobs_running = self.thumbnail_job.is_some()
-            || self.metadata_job.is_some()
-            || self.cache_check_job.is_some();
-        if jobs_running {
-            if let Some(receiver) = &self.folder_events {
-                while receiver.try_recv().is_ok() {}
-            }
-            self.folder_dirty_since = None;
-            return;
-        }
-
-        let watched = self.watched_folder.clone();
+        let watched = self.watched_folder.as_deref();
         let mut dirty = false;
         if let Some(receiver) = &self.folder_events {
             while let Ok(message) = receiver.try_recv() {
                 if let Ok(event) = message {
-                    if folder_event_relevant(&event, watched.as_deref()) {
+                    if folder_event_relevant(&event, watched) {
                         dirty = true;
                     }
                 }
             }
         }
+        let now = Instant::now();
         if dirty {
-            self.folder_dirty_since = Some(Instant::now());
+            self.folder_dirty_since = Some(now);
         }
-        if let Some(since) = self.folder_dirty_since {
-            if since.elapsed() >= Duration::from_millis(400) {
-                self.folder_dirty_since = None;
-                self.refresh_entries(ctx);
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
+        // Keep relevant events pending until the workers finish, rather than
+        // letting a rescan race active cache writes or dropping real edits.
+        let jobs_running = self.thumbnail_job.is_some()
+            || self.metadata_job.is_some()
+            || self.cache_check_job.is_some()
+            || self.folder_scan.is_busy();
+        if take_due_folder_rescan(&mut self.folder_dirty_since, now, jobs_running) {
+            self.start_folder_scan();
+        } else if self.folder_dirty_since.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
-    fn tree_children(&mut self, dir: &Path) -> Vec<PathBuf> {
-        if let Some(children) = self.folder_children.get(dir) { return children.clone(); }
-        // Prefer DirEntry::file_type() — on Windows this often avoids a second
-        // GetFileAttributes per entry (critical on network shares with many JPGs).
-        let mut children: Vec<_> = fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                if name == ".thumbnails" || name == ".metadata" {
-                    return None;
-                }
-                let is_dir = entry
-                    .file_type()
-                    .map(|ft| ft.is_dir())
-                    .unwrap_or_else(|_| entry.path().is_dir());
-                is_dir.then(|| entry.path())
-            })
-            .collect();
-        children.sort_by(|a, b| {
-            let an = a.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-            let bn = b.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-            an.cmp(&bn)
-        });
-        self.folder_children.insert(dir.to_path_buf(), children.clone());
-        children
+    fn tree_children(&mut self, dir: &Path, expanded: bool) -> Option<Vec<PathBuf>> {
+        if let Some(children) = self.folder_children.get(dir) {
+            return Some(children.clone());
+        }
+        if expanded && !self.tree_scan.is_busy() {
+            let dir = dir.to_path_buf();
+            self.tree_scan.submit(move |cancel| {
+                let children = scan_child_folders(&dir, cancel);
+                (dir, children)
+            });
+        }
+        None
     }
     fn select(&mut self, index: usize, ctx: &EguiContext) {
-        if self.selected == Some(index) { return; }
-        self.selected = Some(index); self.image_texture = None;
-        self.film_view.reset(); self.viewer_view.reset();
-        let path = self.entries[index].path.clone();
-        self.metadata = self.load_selection_metadata(&path);
-        // Full-res decode is expensive — only when Filmstrip/viewer actually need it.
-        if self.mode == Mode::Filmstrip || self.viewer_open {
-            self.reload_selected_texture(ctx);
-        }
-    }
-
-    /// Prefer the metadata cache on the UI thread; re-parse only for Full meta or a miss.
-    fn load_selection_metadata(&self, path: &Path) -> Metadata {
-        let file_name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        if self.show_full_meta {
-            return read_metadata(path, &self.parsers)
-                .unwrap_or_else(|e| Metadata::error(e.to_string()));
-        }
-        if !self.meta_store.is_stale(path) {
-            if let Some(cached) = self.meta_store.load(path) {
-                let mut fields = vec![("File".into(), file_name)];
-                fields.extend(cached.fields);
-                return Metadata {
-                    fields,
-                    raw: Vec::new(),
-                    parser: cached.parser,
-                };
+        let path = &self.entries[index].path;
+        if let Some(selected) = &mut self.selected {
+            if &selected.path == path {
+                selected.index = index;
+                return;
             }
         }
-        // During a background rebuild, do not re-parse on the UI thread (disk lock-up).
-        if self.metadata_job.is_some() {
-            return Metadata {
-                fields: vec![
-                    ("File".into(), file_name),
-                    ("Status".into(), "Indexing metadata…".into()),
-                ],
-                raw: Vec::new(),
-                parser: None,
-            };
-        }
-        read_metadata(path, &self.parsers).unwrap_or_else(|e| Metadata::error(e.to_string()))
+        self.selected = Some(Selection { path: path.clone(), index });
+        self.invalidate_preview();
+        self.film_view.reset(); self.viewer_view.reset();
+        self.refresh_selection_metadata();
+        ctx.request_repaint();
     }
 
-    fn reload_selected_texture(&mut self, ctx: &EguiContext) {
-        let Some(path) = self.selected_path() else {
-            self.image_texture = None;
+    fn refresh_selection_metadata(&mut self) {
+        let Some(path) = self.selected_path() else { return; };
+        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let full = self.show_full_meta;
+        let use_cache = !self.metadata_refresh_paths.contains(&path) && !full;
+        let indexing = !full && self.metadata_job.is_some();
+        let store = Arc::clone(&self.meta_store);
+        let parsers = self.parsers.clone();
+        self.metadata = metadata_status(&file, "Loading metadata…");
+        self.selection_meta_worker.submit(move |cancel| {
+            if use_cache {
+                if let Some(cached) = store.load_fresh(&path) {
+                    return Metadata {
+                        fields: cached.fields, raw: Vec::new(), parser: cached.parser,
+                        has_workflow: cached.has_workflow,
+                    };
+                }
+            }
+            if indexing || cancel.is_cancelled() {
+                return metadata_status(&file, "Indexing metadata…");
+            }
+            read_metadata(&path, &parsers).unwrap_or_else(|error| Metadata::error(error.to_string()))
+        });
+    }
+
+    fn copy_selected_workflow(&mut self) {
+        if let Some((_, workflow)) = self.metadata.raw.iter().find(|(key, _)| is_workflow_key(key)) {
+            copy(workflow);
             return;
-        };
-        self.image_texture = load_display_image(&path, &self.meta_store)
-            .ok()
-            .map(|image| ctx.load_texture("full-image", image, TextureOptions::default()));
+        }
+        let Some(path) = self.selected_path() else { return; };
+        match png_text_chunks(&path) {
+            Ok(chunks) => {
+                if let Some((_, workflow)) = chunks.into_iter().find(|(key, _)| is_workflow_key(key)) {
+                    copy(&workflow);
+                } else {
+                    self.notice = Some("This image has no embedded workflow.".into());
+                }
+            }
+            Err(error) => self.notice = Some(format!("Could not read the embedded workflow: {error}")),
+        }
     }
 
-    /// Lazily decode the selected full image when Filmstrip/viewer needs it.
+    fn invalidate_preview(&mut self) {
+        self.preview_worker.cancel();
+        self.preview_requested = false;
+        self.preview_error = None;
+        self.image_texture = None;
+    }
+
+    /// Request a full-resolution preview only when Filmstrip/viewer needs it.
     fn ensure_selected_texture(&mut self, ctx: &EguiContext) {
-        if self.image_texture.is_some() || self.selected.is_none() {
+        if self.preview_requested {
             return;
         }
-        self.reload_selected_texture(ctx);
+        let Some(path) = self.selected_path() else { return; };
+        let store = Arc::clone(&self.meta_store);
+        self.preview_requested = true;
+        self.preview_worker.submit(move |_| load_display_image(&path, &store));
+        ctx.request_repaint();
     }
 
-    /// Rotate the selected image by `steps_cw` quarter-turns (mod 4). Updates
-    /// `.metadata` orientation and regenerates the thumbnail; original file untouched.
+    fn preview_status(&self) -> &str {
+        self.preview_error.as_deref().unwrap_or_else(|| {
+            if self.selected.is_some() { "Loading image…" } else { "Select an image" }
+        })
+    }
+
+    /// Rotate the selected image by `steps_cw` quarter-turns (mod 4). Stores a
+    /// display override and regenerates the thumbnail; original file untouched.
     fn rotate_selected(&mut self, steps_cw: u8, ctx: &EguiContext) {
         let Some(path) = self.selected_path() else { return; };
         let next = (self.meta_store.display_orientation(&path) + steps_cw) % 4;
@@ -833,32 +987,24 @@ impl App {
             return;
         }
         let thumb = self.config.thumb_path(&path);
-        if let Err(error) = create_thumbnail(&path, &thumb, &self.meta_store) {
-            self.notice = Some(format!("Could not update thumbnail: {error}"));
-        }
-        self.thumb_textures.remove(&path);
+        self.notice = Some(match create_thumbnail(&path, &thumb, &self.meta_store) {
+            Ok(()) => {
+                self.stale_thumbnails.remove(&path);
+                format!("Orientation {next} (0–3, 90° CW steps)")
+            }
+            Err(error) => format!("Orientation saved, but thumbnail update failed: {error}"),
+        });
+        self.thumb_cache.invalidate(&path);
         self.film_view.reset();
         self.viewer_view.reset();
-        self.reload_selected_texture(ctx);
-        self.notice = Some(format!("Orientation {next} (0–3, 90° CW steps)"));
+        self.invalidate_preview();
+        self.ensure_selected_texture(ctx);
     }
 
-    fn thumbnail(&mut self, entry: &Entry, ctx: &EguiContext) -> Option<TextureHandle> {
-        if let Some(t) = self.thumb_textures.get(&entry.path) { return Some(t.clone()); }
-        let thumb = self.config.thumb_path_for_entry(entry);
-        // Missing thumbnails are generated by the worker, not on the UI thread.
-        if !thumb.exists() { return None; }
-        // Decode at most a few thumbs per frame; otherwise a large folder freezes
-        // the UI even though creation itself runs on a background thread.
-        if self.thumb_loads_left == 0 {
-            ctx.request_repaint();
-            return None;
-        }
-        self.thumb_loads_left -= 1;
-        // Thumbnails are already orientation-baked PNGs — load pixels as-is.
-        let image = load_raw_image(&thumb).ok()?;
-        let texture = ctx.load_texture(format!("thumb-{}", entry.path.display()), image, TextureOptions::default());
-        self.thumb_textures.insert(entry.path.clone(), texture.clone()); Some(texture)
+    fn thumbnail(&mut self, index: usize) -> Option<TextureHandle> {
+        let entry = &self.entries[index];
+        if self.stale_thumbnails.contains(&entry.path) { return None; }
+        self.thumb_cache.texture(&entry.path, || self.config.thumb_path_for_entry(entry))
     }
     fn recreate_thumbnails(&mut self) {
         if self.thumbnail_job.is_some() { return; }
@@ -900,7 +1046,7 @@ impl App {
             }
             _ => {}
         }
-        let entries = self.all_entries.clone();
+        let entries = Arc::clone(&self.all_entries);
         if entries.is_empty() {
             return;
         }
@@ -911,6 +1057,10 @@ impl App {
         let thumb_mode = self.config.thumbnails;
         let thumb_root = self.config.thumbnail_folder.clone();
         let store = Arc::clone(&self.meta_store);
+        let force = match kind {
+            CacheCheckKind::Thumbs => self.stale_thumbnails.clone(),
+            CacheCheckKind::Meta => self.metadata_refresh_paths.clone(),
+        };
         std::thread::spawn(move || {
             if cancel_flag.load(Ordering::Relaxed) {
                 return;
@@ -920,27 +1070,24 @@ impl App {
                     let missing: Vec<PathBuf> = entries
                         .iter()
                         .filter(|entry| {
-                            let dest = thumbnail_path_for_stamp(
-                                &entry.path,
-                                thumb_mode,
-                                &thumb_root,
-                                entry.mtime,
-                                entry.size,
-                            );
-                            !dest.exists()
+                            thumbnail_needs_rebuild(entry, thumb_mode, &thumb_root, &force)
                         })
                         .map(|entry| entry.path.clone())
                         .collect();
                     let _ = sender.send(CacheCheckResult::Thumbs(missing));
                 }
                 CacheCheckKind::Meta => {
-                    let missing: Vec<PathBuf> = entries
-                        .iter()
-                        .filter(|entry| {
-                            store.is_stale_with_stamp(&entry.path, entry.mtime, entry.size)
-                        })
-                        .map(|entry| entry.path.clone())
-                        .collect();
+                    let mut missing = Vec::new();
+                    for entry in entries.iter() {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if force.contains(&entry.path)
+                            || store.is_stale_with_stamp(&entry.path, entry.mtime, entry.size)
+                        {
+                            missing.push(entry.path.clone());
+                        }
+                    }
                     let _ = sender.send(CacheCheckResult::Meta(missing));
                 }
             }
@@ -973,20 +1120,25 @@ impl App {
                     break;
                 }
                 let dest = thumbnail_path_for(&path, thumb_mode, &thumb_root);
-                let succeeded = create_thumbnail(&path, &dest, &store).is_ok();
-                if sender.send(succeeded).is_err() {
+                let result = match create_thumbnail(&path, &dest, &store) {
+                    Ok(()) => Ok(path),
+                    Err(error) => Err(ImageJobFailure { path, error }),
+                };
+                if sender.send(result).is_err() {
                     break;
                 }
             }
         });
         if clear_all_textures {
-            self.thumb_textures.clear();
+            self.thumb_cache.clear();
         } else {
-            for path in &paths { self.thumb_textures.remove(path); }
+            for path in &paths { self.thumb_cache.invalidate(path); }
         }
         self.thumbnail_job = Some(BackgroundJob {
             receiver,
             completed: 0,
+            failed: 0,
+            first_failure: None,
             total,
             generation,
             cancel,
@@ -1034,7 +1186,7 @@ impl App {
             if self.config.thumbnails == ThumbnailMode::Central {
                 let _ = fs::create_dir_all(&self.config.thumbnail_folder);
             }
-            self.thumb_textures.clear();
+            self.thumb_cache.clear();
             self.queue_missing_thumbnails();
         }
         self.notice = Some("Config saved".into());
@@ -1043,7 +1195,14 @@ impl App {
 
     fn start_metadata_job(&mut self, paths: Vec<PathBuf>) {
         let total = paths.len();
-        if total == 0 { return; }
+        if total == 0 || self.metadata_job.is_some() { return; }
+        // A manual rebuild supersedes an in-flight metadata check. Its old
+        // list of stale files must not start another batch after this one.
+        if self.cache_check_job.as_ref().is_some_and(|job| matches!(job.kind, CacheCheckKind::Meta)) {
+            if let Some(job) = self.cache_check_job.take() {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
         let (sender, receiver) = mpsc::channel();
         let job_paths = paths;
         let parsers = self.parsers.clone();
@@ -1056,8 +1215,11 @@ impl App {
                 if cancel_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let succeeded = store.write_image_cache(&path, &parsers).is_ok();
-                if sender.send(succeeded).is_err() {
+                let result = match store.write_image_cache(&path, &parsers) {
+                    Ok(()) => Ok(path),
+                    Err(error) => Err(ImageJobFailure { path, error }),
+                };
+                if sender.send(result).is_err() {
                     break;
                 }
             }
@@ -1065,6 +1227,8 @@ impl App {
         self.metadata_job = Some(BackgroundJob {
             receiver,
             completed: 0,
+            failed: 0,
+            first_failure: None,
             total,
             generation,
             cancel,
@@ -1073,14 +1237,14 @@ impl App {
     }
     fn navigate(&mut self, direction: isize, ctx: &EguiContext) {
         if self.entries.is_empty() { return; }
-        let current = self.selected.unwrap_or(0) as isize;
+        let current = self.selected_index().unwrap_or(0) as isize;
         let last = self.entries.len() as isize - 1;
         let target = (current + direction).clamp(0, last) as usize;
         self.jump_to(target, ctx);
     }
     fn jump_to(&mut self, index: usize, ctx: &EguiContext) {
         if index >= self.entries.len() { return; }
-        if self.selected != Some(index) { self.select(index, ctx); }
+        self.select(index, ctx);
         self.scroll_selection_into_view = true;
     }
     fn jump_home(&mut self, ctx: &EguiContext) { self.jump_to(0, ctx); }
@@ -1111,9 +1275,6 @@ impl App {
     }
     fn poll_background_jobs(&mut self) {
         let current_gen = self.job_generation.load(Ordering::Relaxed);
-        let mut thumb_done = false;
-        let mut meta_done = false;
-
         // Drop jobs cancelled by a folder switch (generation mismatch).
         if self
             .thumbnail_job
@@ -1146,28 +1307,25 @@ impl App {
             self.cache_check_job = None;
         }
 
-        if let Some(job) = &mut self.thumbnail_job {
-            while job.receiver.try_recv().is_ok() {
-                job.completed += 1;
-            }
-            if job.completed >= job.total || job.cancel.load(Ordering::Relaxed) {
-                thumb_done = true;
-            }
-        }
-        if let Some(job) = &mut self.metadata_job {
-            while job.receiver.try_recv().is_ok() {
-                job.completed += 1;
-            }
-            if job.completed >= job.total || job.cancel.load(Ordering::Relaxed) {
-                meta_done = true;
-            }
-        }
+        let stale_thumbnails = &mut self.stale_thumbnails;
+        let thumb_cache = &mut self.thumb_cache;
+        let thumb_done = self.thumbnail_job.as_mut().is_some_and(|job| {
+            job.poll_finished(|path| {
+                stale_thumbnails.remove(&path);
+                thumb_cache.invalidate(&path);
+            })
+        });
+        let metadata_refresh_paths = &mut self.metadata_refresh_paths;
+        let meta_done = self.metadata_job.as_mut().is_some_and(|job| {
+            job.poll_finished(|path| { metadata_refresh_paths.remove(&path); })
+        });
 
-        let cache_result = self
-            .cache_check_job
-            .as_ref()
-            .and_then(|job| job.receiver.try_recv().ok());
-        if let Some(result) = cache_result {
+        let cache_result = self.cache_check_job.as_ref().map(|job| job.receiver.try_recv());
+        if matches!(cache_result, Some(Err(mpsc::TryRecvError::Disconnected))) {
+            self.cache_check_job = None;
+            self.notice = Some("Cache check stopped before returning a result.".into());
+        }
+        if let Some(Ok(result)) = cache_result {
             let cancelled = self
                 .cache_check_job
                 .as_ref()
@@ -1178,17 +1336,13 @@ impl App {
                     CacheCheckResult::Thumbs(paths) => {
                         if paths.is_empty() {
                             self.start_cache_check(CacheCheckKind::Meta);
-                        } else {
+                        } else if self.thumbnail_job.is_none() {
                             self.start_thumbnail_job(paths, false);
                         }
                     }
                     CacheCheckResult::Meta(paths) => {
                         if paths.is_empty() {
-                            if self.notice.as_deref() == Some("Checking metadata…")
-                                || self.notice.as_deref() == Some("Checking thumbnails…")
-                            {
-                                self.notice = None;
-                            }
+                            self.notice = None;
                         } else {
                             self.start_metadata_job(paths);
                         }
@@ -1198,30 +1352,26 @@ impl App {
         }
 
         if thumb_done {
-            let cancelled = self
-                .thumbnail_job
-                .as_ref()
-                .is_some_and(|job| job.cancel.load(Ordering::Relaxed));
-            let total = self.thumbnail_job.as_ref().map(|j| j.total).unwrap_or(0);
-            self.thumbnail_job = None;
-            if !cancelled {
-                self.notice = Some(format!("Thumbnail update finished ({total} images)."));
-                // Metadata waits for thumbs so both don't thrash disk/DB together.
-                self.start_cache_check(CacheCheckKind::Meta);
+            if let Some(job) = self.thumbnail_job.take() {
+                if !job.cancel.load(Ordering::Relaxed) {
+                    self.notice = Some(job.summary("Thumbnail update"));
+                    // Metadata waits for thumbs so both don't thrash disk/DB together.
+                    self.start_cache_check(CacheCheckKind::Meta);
+                }
             }
         }
         if meta_done {
-            let cancelled = self
-                .metadata_job
-                .as_ref()
-                .is_some_and(|job| job.cancel.load(Ordering::Relaxed));
-            let total = self.metadata_job.as_ref().map(|j| j.total).unwrap_or(0);
-            self.metadata_job = None;
-            if !cancelled {
-                self.notice = Some(format!("Metadata cache update finished ({total} images)."));
-                // New sidecars may change which images match the active filter.
-                self.apply_view_filter(None);
-                self.start_cache_check(CacheCheckKind::Meta);
+            if let Some(job) = self.metadata_job.take() {
+                if !job.cancel.load(Ordering::Relaxed) {
+                    self.notice = Some(job.summary("Metadata cache update"));
+                    // New sidecars may change which images match the active filter.
+                    self.apply_view_filter(None);
+                    if !self.show_full_meta {
+                        self.refresh_selection_metadata();
+                    }
+                    // Do not immediately rescan: persistent failures would otherwise
+                    // be retried forever. A later folder scan or manual rebuild can retry.
+                }
             }
         }
         if self.thumbnail_job.is_some()
@@ -1250,8 +1400,12 @@ impl App {
             self.notice = Some(format!("Creating/updating {}", parts.join(" · ")));
         }
     }
+    fn selected_index(&self) -> Option<usize> {
+        self.selected.as_ref().map(|selected| selected.index)
+    }
+
     fn selected_path(&self) -> Option<PathBuf> {
-        self.selected.and_then(|index| self.entries.get(index).map(|entry| entry.path.clone()))
+        self.selected.as_ref().map(|selected| selected.path.clone())
     }
     /// Queue an OS file drag (drop into ComfyUI to open a tab with embedded workflow).
     fn queue_file_drag(&mut self, path: PathBuf) {
@@ -1274,11 +1428,12 @@ impl eframe::App for App {
         if ctx.input(|input| input.viewport().close_requested()) {
             self.cancel_background_jobs();
         }
-        self.thumb_loads_left = 4;
+        self.poll_browse_workers(ctx);
         self.poll_open_requests(ctx);
         self.ensure_folder_watch(ctx);
         self.poll_folder_changes(ctx);
         self.poll_background_jobs();
+        self.thumb_cache.poll(ctx);
         if self.thumbnail_job.is_some()
             || self.metadata_job.is_some()
             || self.cache_check_job.is_some()
@@ -1324,8 +1479,8 @@ impl eframe::App for App {
                     self.go_up();
                 }
                 ui.menu_button("Recreate", |ui| {
-                    let thumbs_busy = self.thumbnail_job.is_some();
-                    let meta_busy = self.metadata_job.is_some();
+                    let thumbs_busy = self.thumbnail_job.is_some() || self.folder_scan.is_busy();
+                    let meta_busy = self.metadata_job.is_some() || self.folder_scan.is_busy();
                     if ui
                         .add_enabled(!thumbs_busy, egui::Button::new("Thumbnails"))
                         .on_hover_text(match self.config.thumbnails {
@@ -1401,7 +1556,7 @@ impl eframe::App for App {
                         }
                     });
                     if filter_changed {
-                        self.apply_view_filter(Some(ctx));
+                        self.queue_text_filter(ctx);
                     }
                 }
                 ui.separator();
@@ -1410,11 +1565,8 @@ impl eframe::App for App {
                 let full_meta_toggle = ui
                     .checkbox(&mut self.show_full_meta, "Full meta")
                     .on_hover_text("Show raw embedded metadata (EXIF / XMP / PNG) for parser authoring");
-                if full_meta_toggle.changed() && self.show_full_meta {
-                    if let Some(path) = self.selected_path() {
-                        self.metadata = read_metadata(&path, &self.parsers)
-                            .unwrap_or_else(|e| Metadata::error(e.to_string()));
-                    }
+                if full_meta_toggle.changed() {
+                    self.refresh_selection_metadata();
                 }
                 ui.separator();
                 let prev_mode = self.mode;
@@ -1572,9 +1724,6 @@ fn folder_tree(ui: &mut egui::Ui, app: &mut App, dir: &Path, changed: &mut bool)
     let name = dir.file_name().unwrap_or_else(|| dir.as_os_str()).to_string_lossy().to_string();
     let is_selected = dir == app.folder;
     let on_path = app.folder.starts_with(dir);
-    let children = app.tree_children(dir);
-    let has_children = !children.is_empty();
-
     // Ancestors of the active folder stay open so the user can navigate back down.
     let open = if on_path && !is_selected {
         true
@@ -1583,6 +1732,8 @@ fn folder_tree(ui: &mut egui::Ui, app: &mut App, dir: &Path, changed: &mut bool)
     } else {
         on_path
     };
+    let children = app.tree_children(dir, open);
+    let has_children = children.as_ref().is_none_or(|children| !children.is_empty());
 
     ui.horizontal(|ui| {
         // Keep Truncate even if a parent ScrollArea resets wrap_mode; Extend would
@@ -1611,10 +1762,13 @@ fn folder_tree(ui: &mut egui::Ui, app: &mut App, dir: &Path, changed: &mut bool)
     });
 
     if has_children && open {
-        let children = children.clone();
         ui.indent(egui::Id::new(("folder-indent", dir.to_path_buf())), |ui| {
-            for child in children {
-                folder_tree(ui, app, &child, changed);
+            if let Some(children) = children {
+                for child in children {
+                    folder_tree(ui, app, &child, changed);
+                }
+            } else {
+                ui.weak("Loading folders…");
             }
         });
     }
@@ -1622,7 +1776,11 @@ fn folder_tree(ui: &mut egui::Ui, app: &mut App, dir: &Path, changed: &mut bool)
 
 fn thumbnails_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
     ui.heading(app.folder.display().to_string());
-    if app.view_filter.is_active() {
+    if app.folder_scan.is_busy() && app.entries.is_empty() {
+        ui.label("Scanning folder…");
+    } else if app.filter_due.is_some() || app.filter_worker.is_busy() {
+        ui.label("Filtering images…");
+    } else if app.view_filter.is_active() {
         ui.label(format!(
             "{} of {} image(s) · double-click to open viewer · Shift+drag into ComfyUI",
             app.entries.len(),
@@ -1640,42 +1798,33 @@ fn thumbnails_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
             app.entries.len()
         ));
     }
-    let width = ui.available_width(); let columns = (width / 184.0).max(1.0) as usize;
+    const TILE: f32 = 166.0;
+    const COLUMN: f32 = 184.0;
+    const ROW: f32 = 200.0;
+    let columns = (ui.available_width() / COLUMN).max(1.0) as usize;
     app.thumb_columns = columns;
-    let scroll_selected = app.scroll_selection_into_view;
-    ScrollArea::vertical().show(ui, |ui| {
-        egui::Grid::new("thumb-grid").spacing([18.0, 14.0]).show(ui, |ui| {
-            for i in 0..app.entries.len() {
-                let entry = app.entries[i].clone();
-                let texture = app.thumbnail(&entry, ctx);
-                ui.vertical(|ui| {
-                    let r = if let Some(t) = texture {
-                        ui.add(
-                            egui::ImageButton::new(Image::new(&t).fit_to_exact_size(Vec2::splat(160.0)))
-                                .selected(app.selected == Some(i))
-                                .sense(egui::Sense::click_and_drag()),
-                        )
-                        .on_hover_text("Shift+drag into ComfyUI to open the embedded workflow")
-                    } else {
-                        ui.add(egui::Button::new("...").sense(egui::Sense::click_and_drag()))
-                    };
-                    if r.clicked() { app.select(i, ctx); }
-                    if r.double_clicked() { app.viewer_open = true; }
-                    let shift = ui.input(|input| input.modifiers.shift);
-                    if shift && r.drag_started() {
-                        app.select(i, ctx);
-                        app.queue_file_drag(entry.path.clone());
-                    }
-                    if scroll_selected && app.selected == Some(i) {
-                        r.scroll_to_me(Some(egui::Align::Center));
-                    }
-                    ui.label(egui::RichText::new(entry.name).small());
-                });
-                if (i + 1) % columns == 0 { ui.end_row(); }
+    let count = app.entries.len();
+    let rows = count.div_ceil(columns);
+    let mut scroll = ScrollArea::vertical().id_salt("thumb-grid");
+    if let Some(index) = take_thumb_scroll_target(app) {
+        scroll = scroll.vertical_scroll_offset(centered_slot_offset(index / columns, ROW, rows, ui.available_height()));
+    }
+    scroll.show_viewport(ui, |ui, viewport| {
+        let origin = ui.max_rect().min;
+        ui.set_min_height(rows as f32 * ROW);
+        for row in visible_slots(viewport.min.y, viewport.max.y, ROW, rows) {
+            let start = row * columns;
+            for index in start..(start + columns).min(count) {
+                let pos = origin + egui::vec2(((index - start) as f32) * COLUMN, row as f32 * ROW);
+                let rect = egui::Rect::from_min_size(pos, Vec2::splat(TILE));
+                thumbnail_slot(ui, app, ctx, index, rect);
+                ui.put(
+                    egui::Rect::from_min_size(pos + egui::vec2(0.0, TILE), egui::vec2(TILE, 20.0)),
+                    egui::Label::new(egui::RichText::new(&app.entries[index].name).small()).truncate(),
+                );
             }
-        });
+        }
     });
-    if scroll_selected { app.scroll_selection_into_view = false; }
 }
 
 fn filmstrip_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
@@ -1688,37 +1837,82 @@ fn filmstrip_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
         }
     } else {
         ui.allocate_ui(Vec2::new(ui.available_width(), image_height), |ui| {
-            ui.centered_and_justified(|ui| { ui.label("Select an image"); });
+            ui.centered_and_justified(|ui| { ui.label(app.preview_status()); });
         });
     }
     ui.separator();
-    let scroll_selected = app.scroll_selection_into_view;
-    ScrollArea::horizontal().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            for i in 0..app.entries.len() {
-                let entry = app.entries[i].clone();
-                if let Some(t) = app.thumbnail(&entry, ctx) {
-                    let r = ui.add(
-                        egui::ImageButton::new(Image::new(&t).fit_to_exact_size(Vec2::splat(110.0)))
-                            .selected(app.selected == Some(i))
-                            .sense(egui::Sense::click_and_drag()),
-                    )
-                    .on_hover_text("Shift+drag into ComfyUI");
-                    if r.clicked() { app.select(i, ctx); }
-                    if r.double_clicked() { app.viewer_open = true; }
-                    let shift = ui.input(|input| input.modifiers.shift);
-                    if shift && r.drag_started() {
-                        app.select(i, ctx);
-                        app.queue_file_drag(entry.path.clone());
-                    }
-                    if scroll_selected && app.selected == Some(i) {
-                        r.scroll_to_me(Some(egui::Align::Center));
-                    }
-                }
-            }
-        });
+    const TILE: f32 = 116.0;
+    const SLOT: f32 = 124.0;
+    let count = app.entries.len();
+    let width = ui.available_width();
+    let margin = ((width - count as f32 * SLOT) / 2.0).max(0.0);
+    let mut scroll = ScrollArea::horizontal().id_salt("filmstrip-scroll");
+    if let Some(index) = take_thumb_scroll_target(app) {
+        scroll = scroll.horizontal_scroll_offset(centered_slot_offset(index, SLOT, count, width));
+    }
+    scroll.show_viewport(ui, |ui, viewport| {
+        let origin = ui.max_rect().min + egui::vec2(margin, 0.0);
+        ui.set_min_size(egui::vec2(count as f32 * SLOT + margin, TILE));
+        for index in visible_slots(viewport.min.x - margin, viewport.max.x - margin, SLOT, count) {
+            let rect = egui::Rect::from_min_size(origin + egui::vec2(index as f32 * SLOT, 0.0), Vec2::splat(TILE));
+            thumbnail_slot(ui, app, ctx, index, rect);
+        }
     });
-    if scroll_selected { app.scroll_selection_into_view = false; }
+}
+
+fn take_thumb_scroll_target(app: &mut App) -> Option<usize> {
+    if std::mem::take(&mut app.scroll_selection_into_view) {
+        app.selected_index()
+    } else {
+        None
+    }
+}
+
+fn centered_slot_offset(index: usize, pitch: f32, count: usize, viewport: f32) -> f32 {
+    (((index as f32 + 0.5) * pitch) - viewport / 2.0)
+        .clamp(0.0, (count as f32 * pitch - viewport).max(0.0))
+}
+
+fn visible_slots(min: f32, max: f32, pitch: f32, count: usize) -> std::ops::Range<usize> {
+    let start = ((min / pitch).floor() as usize).min(count);
+    let end = ((max / pitch).ceil() as usize).clamp(start, count);
+    start..end
+}
+
+fn thumbnail_slot(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext, index: usize, rect: egui::Rect) {
+    let entry = &app.entries[index];
+    let response = ui.interact(rect, ui.make_persistent_id(("thumbnail", &entry.path)), egui::Sense::click_and_drag());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ImageButton, true, &entry.name));
+    let response = response.on_hover_text("Shift+drag into ComfyUI to open the embedded workflow");
+    let selected = app.selected_index() == Some(index);
+    let visuals = ui.style().interact(&response);
+    let (fill, stroke) = if selected {
+        (ui.visuals().selection.bg_fill, ui.visuals().selection.stroke)
+    } else {
+        (visuals.weak_bg_fill, visuals.bg_stroke)
+    };
+    ui.painter().rect_filled(rect, 3.0, fill);
+    if let Some(texture) = app.thumbnail(index) {
+        let size = texture.size_vec2();
+        let scale = (rect.width() - 6.0) / size.x.max(size.y);
+        ui.painter().image(texture.id(), egui::Rect::from_center_size(rect.center(), size * scale),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+    } else {
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "…",
+            egui::TextStyle::Body.resolve(ui.style()), visuals.text_color());
+    }
+    ui.painter().rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
+
+    if response.clicked() || response.double_clicked() {
+        app.select(index, ctx);
+    }
+    if response.double_clicked() {
+        app.viewer_open = true;
+    }
+    if response.drag_started() && ui.input(|input| input.modifiers.shift) {
+        app.select(index, ctx);
+        if let Some(path) = app.selected_path() { app.queue_file_drag(path); }
+    }
 }
 
 fn viewer_ui(ctx: &EguiContext, app: &mut App) {
@@ -1753,7 +1947,7 @@ fn viewer_ui(ctx: &EguiContext, app: &mut App) {
                         start_file_drag = true;
                     }
                 } else {
-                    ui.label("Select an image in the main window.");
+                    ui.label(app.preview_status());
                 }
             });
         },
@@ -1987,8 +2181,12 @@ fn metadata_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
     if let Some(parser) = &m.parser {
         ui.label(egui::RichText::new(format!("Parser: {parser}")).small().weak());
     }
-    let has_workflow = m.raw.iter().any(|(key, _)| key.eq_ignore_ascii_case("workflow"));
-    let workflow = m.raw.iter().find(|(key, _)| key.eq_ignore_ascii_case("workflow")).map(|(_, value)| value.clone());
+    let offer_workflow = m.has_workflow.unwrap_or_else(|| {
+        // Old cache entries do not have a flag. Offer a lazy lookup for PNGs.
+        app.selected.as_ref().and_then(|selected| selected.path.extension())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    });
+    let mut filter_changed = false;
 
     let scroll_h = ui.available_height();
     ScrollArea::vertical()
@@ -2040,7 +2238,7 @@ fn metadata_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
                                 } else {
                                     app.view_filter.active_lora = Some(lora_name.clone());
                                 }
-                                app.apply_view_filter(Some(ctx));
+                                filter_changed = true;
                             }
                         }
                     });
@@ -2054,14 +2252,17 @@ fn metadata_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
             metadata_field(ui, &field, &value);
             index += 1;
         }
-        if has_workflow {
-            if let Some(workflow) = &workflow {
-                if ui.button("Copy workflow").clicked() { copy(workflow); }
+        if offer_workflow {
+            if ui.button("Copy workflow").clicked() {
+                app.copy_selected_workflow();
             }
             ui.label(egui::RichText::new("Shift+drag the thumbnail or image into ComfyUI to open the workflow.").small().weak());
             ui.separator();
         }
     });
+    if filter_changed {
+        app.apply_view_filter(Some(ctx));
+    }
 }
 fn metadata_field(ui: &mut egui::Ui, key: &str, value: &str) {
     ui.label(egui::RichText::new(key).strong());
@@ -2322,10 +2523,45 @@ fn render_json_scalar(ui: &mut egui::Ui, value: &serde_json::Value) {
 
 fn copy(value: &str) { if let Ok(mut clipboard) = Clipboard::new() { let _ = clipboard.set_text(value); } }
 
-fn scan_images(folder: &Path) -> Vec<Entry> {
-    let Ok(read) = fs::read_dir(folder) else { return Vec::new(); };
-    let mut files: Vec<_> = read
+// The caller resolves the folder first; a different spelling of the parent
+// does not require canonicalizing each image on the UI thread.
+fn find_entry(entries: &[Entry], path: &Path) -> Option<usize> {
+    let name = path.file_name()?;
+    entries.iter().position(|entry| entry.path.file_name() == Some(name)).or_else(|| {
+        if cfg!(windows) {
+            entries.iter().position(|entry| entry.path.file_name().is_some_and(|candidate| candidate.eq_ignore_ascii_case(name)))
+        } else {
+            None
+        }
+    })
+}
+
+fn metadata_status(file: &str, status: &str) -> Metadata {
+    Metadata {
+        fields: vec![("File".into(), file.into()), ("Status".into(), status.into())],
+        ..Metadata::default()
+    }
+}
+
+fn scan_child_folders(dir: &Path, cancel: &Cancellation) -> Vec<PathBuf> {
+    let mut children: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten()
+        .take_while(|_| !cancel.is_cancelled())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            if name == ".thumbnails" || name == ".metadata" { return None; }
+            // DirEntry::file_type avoids an extra attribute lookup on many filesystems.
+            let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or_else(|_| entry.path().is_dir());
+            is_dir.then(|| entry.path())
+        })
+        .collect();
+    children.sort_by_cached_key(|path| path.file_name().unwrap_or_default().to_string_lossy().to_lowercase());
+    children
+}
+
+fn scan_images(folder: &Path, cancel: &Cancellation) -> Result<Vec<Entry>> {
+    let mut files: Vec<_> = fs::read_dir(folder)?
         .flatten()
+        .take_while(|_| !cancel.is_cancelled())
         .filter_map(|entry| {
             let path = entry.path();
             if !is_image(&path) {
@@ -2335,26 +2571,54 @@ fn scan_images(folder: &Path) -> Vec<Entry> {
             if !meta.is_file() {
                 return None;
             }
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            let modified = meta.modified().ok();
+            let mtime = modified
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             Some(Entry {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 path,
+                modified,
                 mtime,
                 size: meta.len(),
             })
         })
         .collect();
-    files.sort_by_key(|entry| entry.name.to_lowercase());
-    files
+    if !cancel.is_cancelled() {
+        files.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.path.clone()));
+    }
+    Ok(files)
 }
 
-/// Ignore cache-dir writes and pure "watched root" noise; other changes may add/remove images.
+fn thumbnail_needs_rebuild(
+    entry: &Entry,
+    mode: ThumbnailMode,
+    root: &Path,
+    force: &BTreeSet<PathBuf>,
+) -> bool {
+    force.contains(&entry.path)
+        || !thumbnail_path_for_stamp(&entry.path, mode, root, entry.mtime, entry.size).exists()
+}
+
+fn take_due_folder_rescan(pending: &mut Option<Instant>, now: Instant, jobs_running: bool) -> bool {
+    if jobs_running || !pending.is_some_and(|since| now - since >= Duration::from_millis(400)) {
+        return false;
+    }
+    *pending = None;
+    true
+}
+
+/// Ignore reads, cache-dir writes and pure "watched root" noise.
 fn folder_event_relevant(event: &Event, watched_folder: Option<&Path>) -> bool {
+    if event.need_rescan() {
+        return true;
+    }
+    if let notify::EventKind::Access(kind) = event.kind {
+        if !matches!(kind, notify::event::AccessKind::Close(notify::event::AccessMode::Write)) {
+            return false;
+        }
+    }
     event.paths.iter().any(|path| {
         if let Some(watched) = watched_folder {
             if path == watched {
@@ -2390,12 +2654,6 @@ fn create_thumbnail(source: &Path, destination: &Path, store: &MetaStore) -> Res
     Ok(())
 }
 
-fn load_raw_image(path: &Path) -> Result<ColorImage> {
-    let img = image::open(path)?.to_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    Ok(ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
-}
-
 fn load_display_image(path: &Path, store: &MetaStore) -> Result<ColorImage> {
     let img = open_with_quarters(path, store.display_orientation(path))?.to_rgba8();
     let size = [img.width() as usize, img.height() as usize];
@@ -2415,5 +2673,160 @@ fn apply_quarter_turns(img: image::DynamicImage, quarters: u8) -> image::Dynamic
         2 => image::DynamicImage::ImageRgba8(imageops::rotate180(&img)),
         3 => image::DynamicImage::ImageRgba8(imageops::rotate270(&img)),
         _ => img,
+    }
+}
+
+#[cfg(test)]
+mod gallery_layout_tests {
+    use super::*;
+
+    #[test]
+    fn large_folders_only_visit_visible_slots_even_after_a_keyboard_jump() {
+        let count = 100_000usize;
+        let columns = 5;
+        let rows = count.div_ceil(columns);
+        let ctx = EguiContext::default();
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(940.0, 600.0));
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let height = 240.0;
+                let grid_offset = centered_slot_offset(rows - 1, 200.0, rows, height);
+                let grid = ScrollArea::vertical().vertical_scroll_offset(grid_offset)
+                    .max_height(height).show_viewport(ui, |ui, viewport| {
+                        ui.set_min_height(rows as f32 * 200.0);
+                        visible_slots(viewport.min.y, viewport.max.y, 200.0, rows)
+                    });
+                assert!(grid.inner.contains(&(rows - 1)));
+                assert!(grid.inner.len() * columns <= 20);
+
+                let width = ui.available_width();
+                let strip_offset = centered_slot_offset(count - 1, 124.0, count, width);
+                let strip = ScrollArea::horizontal().horizontal_scroll_offset(strip_offset)
+                    .show_viewport(ui, |ui, viewport| {
+                        ui.set_min_size(egui::vec2(count as f32 * 124.0, 116.0));
+                        visible_slots(viewport.min.x, viewport.max.x, 124.0, count)
+                    });
+                assert!(strip.inner.contains(&(count - 1)));
+                assert!(strip.inner.len() <= 9);
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod folder_refresh_tests {
+    use super::*;
+
+    fn entry(path: PathBuf, nanos: u32) -> Entry {
+        Entry {
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path,
+            modified: Some(UNIX_EPOCH + Duration::new(1, nanos)),
+            mtime: 1,
+            size: 10,
+        }
+    }
+
+    #[test]
+    fn detects_same_second_replacements_without_invalidating_other_images() {
+        // Windows SystemTime only stores multiples of 100 ns.
+        let before = [entry("changed.png".into(), 100), entry("keep.png".into(), 100), entry("old.png".into(), 100)];
+        let after = [entry("changed.png".into(), 200), entry("keep.png".into(), 100), entry("new.png".into(), 100)];
+        assert_ne!(before, after);
+        assert_eq!(changed_image_paths(&before, &after), BTreeSet::from([PathBuf::from("changed.png")]));
+    }
+
+    #[test]
+    fn filtering_preserves_identity_not_the_old_index() {
+        let first = entry("first.png".into(), 0);
+        let second = entry("second.png".into(), 0);
+        let selected = Selection { path: first.path.clone(), index: 0 };
+        assert_eq!(selected.index_in(std::slice::from_ref(&second)), None);
+        assert_eq!(selected.index_in(&[second, first]), Some(1));
+    }
+
+    #[test]
+    fn pending_change_waits_for_jobs_and_debounce() {
+        let event_time = Instant::now();
+        let mut pending = Some(event_time);
+        let early = event_time + Duration::from_millis(100);
+        let later = event_time + Duration::from_secs(1);
+        assert!(!take_due_folder_rescan(&mut pending, early, false));
+        assert!(!take_due_folder_rescan(&mut pending, later, true));
+        assert_eq!(pending, Some(event_time));
+        assert!(take_due_folder_rescan(&mut pending, later, false));
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn ignores_cache_noise_but_accepts_source_changes() {
+        let root = Path::new("pictures");
+        let event = |path| Event::new(notify::EventKind::Any).add_path(root.join(path));
+        for path in [".thumbnails/image.png.png", ".metadata/image.png.json", ""] {
+            assert!(!folder_event_relevant(&event(path), Some(root)));
+        }
+        assert!(folder_event_relevant(&event("image.png"), Some(root)));
+        let rename = event("old.png").add_path(root.join("new.png"));
+        assert!(folder_event_relevant(&rename, Some(root)));
+    }
+
+    #[test]
+    fn changed_sources_rebuild_even_if_thumbnail_exists_in_either_mode() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("comruvi-thumb-test-{}-{nonce}", std::process::id()));
+        let entry = entry(root.join("image.png"), 1);
+        let force = BTreeSet::from([entry.path.clone()]);
+        for mode in [ThumbnailMode::Central, ThumbnailMode::Distributed] {
+            let dest = thumbnail_path_for_stamp(&entry.path, mode, &root, entry.mtime, entry.size);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::write(dest, b"old thumbnail").unwrap();
+            assert!(!thumbnail_needs_rebuild(&entry, mode, &root, &BTreeSet::new()));
+            assert!(thumbnail_needs_rebuild(&entry, mode, &root, &force));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod background_job_tests {
+    use super::*;
+
+    fn job(total: usize, receiver: Receiver<std::result::Result<PathBuf, ImageJobFailure>>) -> BackgroundJob {
+        BackgroundJob {
+            receiver,
+            completed: 0,
+            failed: 0,
+            first_failure: None,
+            total,
+            generation: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn batch_finishes_with_successes_and_failures() {
+        let (sender, receiver) = mpsc::channel();
+        let mut job = job(2, receiver);
+        assert!(!job.poll_finished(|_| {}));
+        sender.send(Ok(PathBuf::from("updated.png"))).unwrap();
+        assert!(!job.poll_finished(|path| assert_eq!(path, Path::new("updated.png"))));
+        sender.send(Err(ImageJobFailure {
+            path: PathBuf::from("unwritable.png"),
+            error: anyhow::anyhow!("cannot write cache"),
+        })).unwrap();
+        assert!(job.poll_finished(|_| {}));
+        assert_eq!(job.summary("Metadata cache update"),
+            "Metadata cache update stopped: 1 updated, 1 failed. First error: unwritable.png: cannot write cache");
+    }
+
+    #[test]
+    fn disconnected_worker_finishes_with_unreported_images() {
+        let (sender, receiver) = mpsc::channel();
+        let mut job = job(3, receiver);
+        sender.send(Ok(PathBuf::from("updated.png"))).unwrap();
+        drop(sender);
+        assert!(job.poll_finished(|_| {}));
+        assert_eq!(job.summary("Metadata cache update"),
+            "Metadata cache update stopped: 1 updated, 0 failed, 2 unfinished (worker stopped early)");
     }
 }

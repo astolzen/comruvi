@@ -3,7 +3,8 @@
 **comruvi** (ComfyUI Rust Viewer) is a local-first image browser intended for
 AI-generated images. It shows folders, thumbnail and filmstrip views, and the
 generation metadata embedded in an image. It currently supports PNG and JPEG.
-The UI and filesystem code use portable Rust APIs.
+The UI and filesystem code use portable Rust APIs. See the [performance baseline](docs/performance.md)
+for test and benchmark commands.
 
 comruvi is a fully AI coded Project using both ChatGPT 5.6 and CursorAI.
 
@@ -30,9 +31,9 @@ powershell -ExecutionPolicy Bypass -File .\installer\pack-windows.ps1
 **MSI:** `dist/comruvi-<version>-windows-x64.msi`
 
 ```powershell
-msiexec /i dist\comruvi-0.1.5-windows-x64.msi
+msiexec /i dist\comruvi-0.1.6-windows-x64.msi
 # quiet, keep existing config/parsers:
-msiexec /i dist\comruvi-0.1.5-windows-x64.msi CONFLICTACTION=Keep /qn
+msiexec /i dist\comruvi-0.1.6-windows-x64.msi CONFLICTACTION=Keep /qn
 ```
 
 The installer shows a beta warning (Next/Cancel), then a single **AGPL-3.0**
@@ -109,7 +110,7 @@ Supported input formats in this beta release are PNG, JPG, and JPEG.
 - In the filmstrip image and separate viewer, scroll the mouse wheel or press
   **Up/Down** to zoom, and drag with the mouse to pan. Press **0** to reset to fit
   window or **1** for 100% (actual-pixel) zoom. Press **3** / **2** to rotate the
-  view 90° clockwise / counterclockwise (updates `.metadata` orientation and the
+  view 90° clockwise / counterclockwise (saves a display override and updates the
   thumbnail; the original file is unchanged). Filmstrip mode shows the current
   zoom level in the top toolbar.
 - The metadata pane is driven by **translator** files: each image is matched to a
@@ -123,7 +124,7 @@ Supported input formats in this beta release are PNG, JPG, and JPEG.
 
 comruvi creates a readable TOML configuration at
 `~/.config/comruvi/config.toml` (on Windows, `%USERPROFILE%\.config\comruvi\config.toml`).
-It records `version = 0.15`, the last opened folder, `parserdir` (directory of
+It records `version = 0.16`, the last opened folder, `parserdir` (directory of
 translator files), `metadata` / `metadata_db` / `thumbnails` /
 `thumbnail_folder` (see below), and up to ten favorites as `quick0` through
 `quick9`; unused quick keys are omitted. It also writes the reserved future
@@ -149,7 +150,9 @@ With `metadata = "db"`, filters and **Recreate → Metadata** read/write the SQL
 file. Each image row is identified by a hash of **file name + mtime + size** (not
 the folder path), so moving a file between directories does not require rebuilding
 its metadata. On Windows the default database is
-`%LOCALAPPDATA%\comruvi\metadata.sqlite`.
+`%LOCALAPPDATA%\comruvi\metadata.sqlite`. Rotation overrides are stored separately
+from indexed metadata: in the same SQLite database, or as
+`.metadata/<filename>.orientation.json` in file mode.
 
 With `thumbnails = "central"`, thumbnails are stored under `thumbnail_folder` as
 `aa/bb/<same-hash>.png` (two directory levels from the content id). Moving the
@@ -193,12 +196,8 @@ Comruvi is an independed project and not affiliated with ComfyUI. It does neithe
 
 ## Current status
 
-**0.1.5 beta.** Left sidepanel width fix (Folders column shrinks with long names).
-Also: MSI beta warning Next/Cancel (one AGPL accept); About/installer binaries
-match `VERSION`; faster deep/network folder navigation; extended JPEG XMP/EXIF
-in Full meta and volltext `search_blob`. Also: folder tree, favorites,
-thumbnails/filmstrip, live folder watching, Shift+drag to ComfyUI, central
-SQLite metadata / central thumbnails (or sidecars), modular translators
-(ComfyUI + EXIF photo + Digikam example + k2regional), orientation keys
-**2**/**3**, Config dialog, Filter, MSI installer. See
-[CHANGELOG.md](CHANGELOG.md).
+**0.1.6 beta.** The thumbnail grid and filmstrip draw only visible items, and
+folder scans, filters, and image previews run in the background. This release
+also fixes indexing retries, live folder updates, and rotation and selection
+handling, and reads uncompressed PNG `iTXt` metadata. See
+[CHANGELOG.md](CHANGELOG.md) for all changes.

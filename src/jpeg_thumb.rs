@@ -160,12 +160,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_canon_exif_thumb_when_present() {
-        let path = Path::new(r"F:\sync\Pictures\test\IMG_3383.JPG");
-        if !path.is_file() {
-            return;
-        }
-        let thumb = exif_jpeg_thumbnail(path).expect("Canon JPG should embed an Exif thumbnail");
-        assert!(thumb.width() <= 640 && thumb.height() <= 640, "{}x{}", thumb.width(), thumb.height());
+    fn prefers_embedded_exif_thumbnail_and_rotates_it() {
+        use crate::test_fixtures::{TempDir, encode, exif_payload, jpeg_with_app1};
+        let dir = TempDir::new(&std::env::temp_dir());
+        let format = image::ImageFormat::Jpeg;
+        let full = encode(&DynamicImage::new_rgb8(48, 32), format);
+        let preview = encode(&DynamicImage::new_rgb8(12, 8), format);
+        let jpeg = jpeg_with_app1(full, &exif_payload(Some(&preview)));
+        let path = dir.write("embedded.jpg", &jpeg);
+        let thumb = load_preview(&path, 24, 1).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (8, 12));
     }
 }

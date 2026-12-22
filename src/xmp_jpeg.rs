@@ -277,17 +277,20 @@ mod tests {
     }
 
     #[test]
-    fn reads_sample_when_present() {
-        let path = Path::new(r"F:\sync\Pictures\test\DSCF0221.JPG");
-        if !path.is_file() {
-            return;
-        }
-        let map = load_xmp_map(path).unwrap();
-        assert!(
-            map.keys()
-                .any(|k| k.contains("TagsList") || k.contains("CatalogSets") || k.contains("subject")),
-            "expected XMP keyword properties, got keys: {:?}",
-            map.keys().collect::<Vec<_>>()
-        );
+    fn reads_embedded_xmp_and_merges_sidecar() {
+        use crate::test_fixtures::{TempDir, encode, jpeg_with_app1};
+        let dir = TempDir::new(&std::env::temp_dir());
+        let xml = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3"/>"#;
+        let sidecar = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5" xmp:Label="Blue"/>"#;
+        let mut payload = XMP_APP1_HEADER.to_vec();
+        payload.extend_from_slice(xml.as_bytes());
+        let pixels = encode(&image::DynamicImage::new_rgb8(10, 5), image::ImageFormat::Jpeg);
+        let jpeg = jpeg_with_app1(pixels, &payload);
+        assert_eq!(extract_xmp_packet(&jpeg).as_deref(), Some(xml));
+        let path = dir.write("photo.jpg", &jpeg);
+        dir.write("photo.jpg.xmp", sidecar.as_bytes());
+        let map = load_xmp_map(&path).unwrap();
+        assert_eq!(map.get("xmp:Rating").map(String::as_str), Some("3"));
+        assert_eq!(map.get("xmp:Label").map(String::as_str), Some("Blue"));
     }
 }

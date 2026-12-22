@@ -4,6 +4,33 @@ All notable changes to comruvi (ComfyUI Rust Viewer) are documented here.
 
 ## Unreleased
 
+## 0.1.6-beta — 2026-12-22
+
+### Fixed
+
+- Metadata indexing reports failed or unfinished files instead of immediately
+  retrying persistent errors.
+- Folder changes are applied after background jobs finish. Replacing an image
+  in place refreshes its preview, thumbnail, and metadata.
+- Rotating an image no longer removes raw text from search or marks an
+  unindexed file as indexed.
+- Filtering keeps the selection, preview, and Info pane in sync. The Info pane
+  refreshes when indexing finishes, and Copy workflow works on cached PNGs.
+- PNG loading now reads uncompressed international text (`iTXt`), including
+  embedded prompts and workflows. Use **Recreate → Metadata** to update existing
+  search indexes for affected images.
+- Regional prompts with non-ASCII text before an inline LoRA tag no longer panic.
+
+### Changed
+
+- The thumbnail grid and filmstrip draw only visible items. Cached thumbnails
+  load in the background, and the app limits how many thumbnail textures it retains.
+- Folder scans, preview decoding, and selection metadata load in the background.
+  Text filters wait for a pause in typing and discard superseded results.
+- PNG metadata extraction skips pixel data instead of reading the entire image.
+- Metadata tests now generate their own PNG, EXIF, and XMP fixtures. An opt-in
+  [release baseline](docs/performance.md) measures browsing components.
+
 ## 0.1.5-beta — 2026-12-21
 
 ### Fixed

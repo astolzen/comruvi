@@ -12,7 +12,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::BufReader,
+    io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -104,12 +104,18 @@ pub struct Metadata {
     pub fields: Vec<(String, String)>,
     pub raw: Vec<(String, String)>,
     pub parser: Option<String>,
+    /// None when workflow availability is not known (e.g. a legacy cache hit).
+    pub has_workflow: Option<bool>,
 }
 
 impl Metadata {
     pub fn error(e: String) -> Self {
-        Self { fields: vec![("Error".into(), e)], raw: vec![], parser: None }
+        Self { fields: vec![("Error".into(), e)], ..Self::default() }
     }
+}
+
+pub fn is_workflow_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("workflow")
 }
 
 /// On-disk sidecar written under `.metadata/` for fast future filtering.
@@ -140,6 +146,8 @@ pub struct CachedImageMeta {
     /// metadata even when no translator surfaces those fields.
     #[serde(default)]
     pub raw_search: String,
+    #[serde(default)]
+    pub has_workflow: Option<bool>,
 }
 
 pub const METADATA_CACHE_VERSION: u32 = 4;
@@ -207,21 +215,8 @@ fn derive_loras(fields: &[(String, String)], active_only: bool) -> Vec<String> {
 }
 
 /// True when no file cache exists, version mismatches, or the image changed on disk.
-pub fn metadata_cache_is_stale_file(image: &Path) -> bool {
-    let cache = metadata_cache_path(image);
-    let Ok(text) = fs::read_to_string(&cache) else {
-        return true;
-    };
-    let Ok(cached) = serde_json::from_str::<CachedImageMeta>(&text) else {
-        return true;
-    };
-    if cached.version != METADATA_CACHE_VERSION {
-        return true;
-    }
-    match source_stamp(image) {
-        Ok((mtime, size)) => cached.source_mtime != mtime || cached.source_size != size,
-        Err(_) => true,
-    }
+pub fn metadata_cache_is_stale_file(image: &Path, mtime: u64, size: u64) -> bool {
+    load_cached_image_meta_file(image).is_none_or(|cached| !cached.is_current(mtime, size))
 }
 
 /// Load a `.metadata` sidecar if present and parseable.
@@ -231,6 +226,10 @@ pub fn load_cached_image_meta_file(image: &Path) -> Option<CachedImageMeta> {
 }
 
 impl CachedImageMeta {
+    pub fn is_current(&self, mtime: u64, size: u64) -> bool {
+        self.version == METADATA_CACHE_VERSION && self.source_mtime == mtime && self.source_size == size
+    }
+
     /// Lowercased blob used for case-insensitive phrase search (volltext filter).
     pub fn search_blob_lower(&self) -> String {
         let mut parts = Vec::new();
@@ -318,6 +317,7 @@ pub fn write_image_metadata_cache_file(image: &Path, parsers: &[ParserConfig]) -
         fields: meta.fields,
         orientation,
         raw_search: raw_search_blob(&meta.raw),
+        has_workflow: meta.has_workflow,
     };
     write_cached_image_meta_file(image, &cached)
 }
@@ -388,9 +388,11 @@ pub fn read_metadata(path: &Path, parsers: &[ParserConfig]) -> Result<Metadata> 
         ],
         raw: vec![],
         parser: None,
+        has_workflow: None,
     };
 
     let bag = collect_bag(path)?;
+    meta.has_workflow = Some(bag.text.keys().any(|key| is_workflow_key(key)));
     for (key, value) in &bag.text {
         meta.raw.push((key.clone(), value.clone()));
     }
@@ -605,19 +607,11 @@ fn run_extract(kind: &str, inputs: &serde_json::Map<String, Value>) -> Vec<Strin
 }
 
 /// Parse `<lora:name:strength>` tags from free text (ComfyUI / Krea convention).
-fn parse_inline_lora_tags(text: &str) -> Vec<(String, String)> {
+fn parse_inline_lora_tags(mut text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i + 7 < bytes.len() {
-        if !text[i..].starts_with("<lora:") {
-            i += 1;
-            continue;
-        }
-        let start = i + "<lora:".len();
-        let Some(end_rel) = text[start..].find('>') else { break; };
-        let inner = &text[start..start + end_rel];
-        i = start + end_rel + 1;
+    while let Some((_, rest)) = text.split_once("<lora:") {
+        let Some((inner, following)) = rest.split_once('>') else { break; };
+        text = following;
         let (name, strength) = match inner.rsplit_once(':') {
             Some((name, strength)) => (name.trim(), strength.trim()),
             None => (inner.trim(), "1"),
@@ -776,35 +770,57 @@ fn linked_node(inputs: &serde_json::Map<String, Value>, key: &str) -> Option<Str
 }
 
 pub fn png_text_chunks(path: &Path) -> Result<Vec<(String, String)>> {
-    use std::io::Read;
-    let mut bytes = vec![];
-    fs::File::open(path)?.read_to_end(&mut bytes)?;
-    let mut result = vec![];
-    let mut pos = 8usize;
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into()?) as usize;
-        let kind = &bytes[pos + 4..pos + 8];
-        if pos + 12 + len > bytes.len() { break; }
-        let data = &bytes[pos + 8..pos + 8 + len];
-        if kind == b"tEXt" {
-            if let Some(n) = data.iter().position(|x| *x == 0) {
-                result.push((String::from_utf8_lossy(&data[..n]).into_owned(), String::from_utf8_lossy(&data[n + 1..]).into_owned()));
-            }
-        } else if kind == b"iTXt" {
-            let mut parts = data.splitn(6, |x| *x == 0);
-            let key = parts.next().unwrap_or_default();
-            let flag = parts.next().unwrap_or_default();
-            let _method = parts.next();
-            let _language = parts.next();
-            let _translated = parts.next();
-            let text = parts.next().unwrap_or_default();
-            if flag == [0] {
-                result.push((String::from_utf8_lossy(key).into_owned(), String::from_utf8_lossy(text).into_owned()));
-            }
+    read_png_text_chunks(&mut BufReader::new(fs::File::open(path)?))
+}
+
+pub(crate) fn read_png_text_chunks(reader: &mut (impl Read + Seek)) -> Result<Vec<(String, String)>> {
+    // Avoid allocating from an unchecked chunk length. Large non-text chunks
+    // (notably pixel data) are always skipped, never read into an output buffer.
+    const MAX_TEXT_CHUNK: u32 = 64 * 1024 * 1024;
+    let mut signature = [0; 8];
+    reader.read_exact(&mut signature)?;
+    anyhow::ensure!(&signature == b"\x89PNG\r\n\x1a\n", "Invalid PNG signature");
+    let mut result = Vec::new();
+    let mut data = Vec::new();
+    loop {
+        let mut header = [0; 8];
+        reader.read_exact(&mut header)?;
+        let len = u32::from_be_bytes(header[..4].try_into()?);
+        let kind = &header[4..];
+        if kind == b"IEND" {
+            break;
         }
-        pos += 12 + len;
+        if len <= MAX_TEXT_CHUNK && matches!(kind, b"tEXt" | b"iTXt") {
+            data.resize(len as usize, 0);
+            reader.read_exact(&mut data)?;
+            if kind == b"tEXt" {
+                if let Some(n) = data.iter().position(|&x| x == 0) {
+                    result.push((String::from_utf8_lossy(&data[..n]).into_owned(), String::from_utf8_lossy(&data[n + 1..]).into_owned()));
+                }
+            } else if let Some(text) = parse_uncompressed_itxt(&data) {
+                result.push(text);
+            }
+            reader.seek_relative(4)?; // CRC
+        } else {
+            reader.seek_relative(i64::from(len) + 4)?;
+        }
     }
     Ok(result)
+}
+
+fn parse_uncompressed_itxt(data: &[u8]) -> Option<(String, String)> {
+    let mut parts = data.splitn(2, |&byte| byte == 0);
+    let keyword = parts.next()?;
+    if !(1..=79).contains(&keyword.len()) {
+        return None;
+    }
+    // Compression flag and method are single bytes, not NUL-delimited fields.
+    let rest = parts.next()?.strip_prefix(b"\0\0")?;
+    let mut parts = rest.splitn(3, |&byte| byte == 0);
+    let _language = parts.next()?;
+    let _translated_keyword = parts.next()?;
+    let text = std::str::from_utf8(parts.next()?).ok()?;
+    Some((keyword.iter().copied().map(char::from).collect(), text.to_owned()))
 }
 
 fn oriented_dimensions(width: u32, height: u32, orientation: u32) -> (u32, u32) {
@@ -1025,60 +1041,129 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::{TempDir, encode, exif_payload, jpeg_with_app1, png_with_chunks};
+    use serde_json::json;
+
+    #[test]
+    fn parses_uncompressed_itxt_fields() {
+        assert_eq!(parse_uncompressed_itxt(b"workflow\0\0\0\0\0{}"), Some(("workflow".into(), "{}".into())));
+        assert_eq!(parse_uncompressed_itxt("prompt\0\0\0fr\0Invite traduite\0café".as_bytes()),
+            Some(("prompt".into(), "café".into())));
+        for chunk in [
+            b"workflow\0\x01\0\0\0compressed".as_slice(),
+            b"workflow\0\0\x01\0\0invalid method",
+            b"workflow\0\0\0en\0missing separator",
+            b"workflow\0\0\0\0\0\xff",
+        ] {
+            assert_eq!(parse_uncompressed_itxt(chunk), None);
+        }
+    }
+
+    #[test]
+    fn png_metadata_reader_skips_large_pixel_payloads() {
+        use std::io::{Cursor, SeekFrom};
+
+        struct CountingReader { inner: Cursor<Vec<u8>>, bytes_read: usize }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let size = self.inner.read(buf)?;
+                self.bytes_read += size;
+                Ok(size)
+            }
+        }
+        impl Seek for CountingReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> { self.inner.seek(pos) }
+        }
+
+        // Synthetic chunk stream for the scanner, not a decodable pixel fixture.
+        let pixels = 8 * 1024 * 1024u32;
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&pixels.to_be_bytes());
+        bytes.extend_from_slice(b"IDAT");
+        bytes.resize(bytes.len() + pixels as usize + 4, 0);
+        let text = b"workflow\0{}";
+        bytes.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(b"tEXt");
+        bytes.extend_from_slice(text);
+        bytes.extend_from_slice(b"\0\0\0\0\0\0\0\0IEND\0\0\0\0");
+        let total = bytes.len();
+        let mut reader = BufReader::with_capacity(8192, CountingReader { inner: Cursor::new(bytes), bytes_read: 0 });
+        assert_eq!(read_png_text_chunks(&mut reader).unwrap(), vec![("workflow".into(), "{}".into())]);
+        let actual = reader.into_inner().bytes_read;
+        assert!(actual <= 8192 + 64, "read {actual} of {total} bytes");
+        eprintln!("PNG metadata scan: {actual} bytes read out of {total}");
+    }
+
+    #[test]
+    fn reads_itxt_workflow_from_portable_png() {
+        let dir = TempDir::new(&std::env::temp_dir());
+        let png = png_with_chunks(&image::DynamicImage::new_rgb8(1, 1), &[
+            (b"iTXt", "workflow\0\0\0\0\0{\"title\":\"café\"}".as_bytes()),
+            (b"tEXt", b"note\0plain text"),
+        ]);
+        let path = dir.write("workflow.png", &png);
+        let metadata = read_metadata(&path, &[]).unwrap();
+        assert_eq!(metadata.has_workflow, Some(true));
+        assert!(metadata.raw.contains(&("workflow".into(), "{\"title\":\"café\"}".into())));
+        assert!(metadata.raw.contains(&("note".into(), "plain text".into())));
+    }
 
     fn parsers() -> Vec<ParserConfig> {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("parsers");
         load_parsers(&dir).expect("load parsers")
     }
 
-    fn example(path: &str) -> Option<PathBuf> {
-        let full = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples").join(path);
-        full.is_file().then_some(full)
-    }
-
-    fn parser_name(path: &str) -> Option<String> {
-        let full = example(path)?;
-        read_metadata(&full, &parsers()).ok()?.parser
+    fn prompt_png(dir: &TempDir, name: &str, nodes: Value) -> PathBuf {
+        let data = format!("prompt\0{nodes}");
+        let png = png_with_chunks(&image::DynamicImage::new_rgb8(1, 1), &[(b"tEXt", data.as_bytes())]);
+        dir.write(name, &png)
     }
 
     #[test]
     fn selects_expected_parsers() {
-        let Some(_) = example("Anima_00175_.png") else { return; };
-        assert_eq!(parser_name("Krea2_2026-07-28_162915_00001_.png").as_deref(), Some("krea-ai"));
-        assert_eq!(parser_name("Anima_00175_.png").as_deref(), Some("anima-ai"));
-        assert_eq!(parser_name("Z-Image_00069_.png").as_deref(), Some("z-image"));
-        assert_eq!(parser_name("f2__00014_.png").as_deref(), Some("flux2"));
-        assert_eq!(parser_name("ComfyUI_00002_.png").as_deref(), Some("comfyui-generic"));
-        assert_eq!(parser_name("Buer_IMG_4380.jpeg").as_deref(), Some("photo"));
+        let dir = TempDir::new(&std::env::temp_dir());
+        let parsers = parsers();
+        for (name, node) in [
+            ("krea-ai", json!({"class_type": "ConditioningKrea2Rebalance"})),
+            ("anima-ai", json!({"class_type": "CLIPTextEncode", "_meta": {"title": "CLIP Text Encode (Positive Prompt)"}})),
+            ("z-image", json!({"class_type": "CLIPTextEncode", "_meta": {"title": "Positive Prompt (Use natural language)"}})),
+            ("flux2", json!({"class_type": "Lora Loader Stack (rgthree)"})),
+            ("comfyui-generic", json!({"class_type": "KSampler"})),
+        ] {
+            let path = prompt_png(&dir, &format!("{name}.png"), json!({"1": node}));
+            assert_eq!(read_metadata(&path, &parsers).unwrap().parser.as_deref(), Some(name));
+        }
     }
 
     #[test]
     fn extracts_key_fields() {
-        let Some(full) = example("Krea2_2026-07-28_162915_00001_.png") else { return; };
-        let meta = read_metadata(&full, &parsers()).unwrap();
-        assert!(meta.fields.iter().any(|(k, v)| k == "Type" && v.contains("Krea")));
-        assert!(meta.fields.iter().any(|(k, v)| k == "LoRA" && v.contains("Detailer-KREA2")));
-        assert!(meta.fields.iter().any(|(k, _)| k == "Positive Prompt"));
-
-        let Some(photo) = example("Buer_IMG_4380.jpeg") else { return; };
-        let meta = read_metadata(&photo, &parsers()).unwrap();
-        assert!(meta.fields.iter().any(|(k, v)| k == "Kamera" && v.contains("EOS R8")));
-        assert!(meta.fields.iter().any(|(k, _)| k == "ISO"));
+        let dir = TempDir::new(&std::env::temp_dir());
+        let path = prompt_png(&dir, "krea.png", json!({
+            "1": {"class_type": "ConditioningKrea2Rebalance"},
+            "2": {"class_type": "CLIPTextEncode", "_meta": {"title": "CLIP Text Encode (Prompt)"}, "inputs": {"text": "blue eyes"}},
+            "3": {"class_type": "Power Lora Loader (rgthree)", "inputs": {"lora_1": {"lora": "Detailer-KREA2", "strength": 0.75}}}
+        }));
+        let meta = read_metadata(&path, &parsers()).unwrap();
+        assert_eq!(field(&meta, "Type").as_deref(), Some("Krea AI generated Image"));
+        assert_eq!(field(&meta, "LoRA").as_deref(), Some("Detailer-KREA2 (weight 0.75; active)"));
+        assert_eq!(field(&meta, "Positive Prompt").as_deref(), Some("blue eyes"));
     }
 
     #[test]
-    fn parses_k2regional_sample_when_present() {
-        let path = PathBuf::from(r"F:\sync\Pictures\test\Krea2_2026-11-03_181903_00001_.png");
-        if !path.is_file() {
-            return;
-        }
+    fn parses_regional_prompt_with_unicode() {
+        let dir = TempDir::new(&std::env::temp_dir());
+        let path = prompt_png(&dir, "regions.png", json!({
+            "1": {"class_type": "ConditioningKrea2Rebalance"},
+            "2": {"class_type": "Krea2RegionalBuilder", "inputs": {
+                "base_prompt": "café near the river <lora:base-detail:0.5>",
+                "regions_data": json!({"regions": [{"desc": "green leaves", "loras": [{"name": "foliage", "strength": 0.8}]}]}).to_string()
+            }}
+        }));
         let meta = read_metadata(&path, &parsers()).unwrap();
         assert_eq!(meta.parser.as_deref(), Some("k2regional"));
-        assert!(meta.fields.iter().any(|(k, v)| k == "Type" && v.contains("Regional")));
-        assert!(meta.fields.iter().any(|(k, _)| k == "Positive Prompt"));
-        assert!(meta.fields.iter().any(|(k, v)| k == "LoRA" && v.contains("4n4st4s14k2")));
-        assert!(meta.fields.iter().any(|(k, v)| k == "LoRA" && v.contains("Detailer-KREA2")));
-        assert!(meta.fields.iter().any(|(k, v)| k == "Region" && v.starts_with("1. ")));
+        assert!(meta.fields.iter().any(|(k, v)| k == "LoRA" && v.contains("base-detail")));
+        assert!(meta.fields.iter().any(|(k, v)| k == "LoRA" && v.contains("foliage")));
+        assert!(field(&meta, "Region").unwrap().contains("green leaves"));
     }
 
     #[test]
@@ -1093,23 +1178,18 @@ mod tests {
     }
 
     #[test]
-    fn formats_canon_and_samsung_samples_when_present() {
-        let album = PathBuf::from(r"F:\sync\Pictures\Album\2026\291027 Vilsalpsee");
-        let canon = album.join("IMG_3223.JPG");
-        let samsung = album.join("20261027_125134.jpg");
-        if !canon.is_file() || !samsung.is_file() {
-            return;
-        }
-        let parsers = parsers();
-        let canon_meta = read_metadata(&canon, &parsers).unwrap();
-        assert_eq!(field(&canon_meta, "Aperture").as_deref(), Some("f/5.6"));
-        assert_eq!(field(&canon_meta, "Shutter Speed").as_deref(), Some("1/400"));
-        assert_eq!(field(&canon_meta, "Focal Length").as_deref(), Some("200 mm"));
-
-        let phone_meta = read_metadata(&samsung, &parsers).unwrap();
-        assert_eq!(field(&phone_meta, "Aperture").as_deref(), Some("f/1.7"));
-        assert_eq!(field(&phone_meta, "Shutter Speed").as_deref(), Some("1/1293"));
-        assert_eq!(field(&phone_meta, "Focal Length").as_deref(), Some("6.3 mm"));
+    fn extracts_and_formats_photo_exif() {
+        let dir = TempDir::new(&std::env::temp_dir());
+        let pixels = encode(&image::DynamicImage::new_rgb8(10, 5), image::ImageFormat::Jpeg);
+        let path = dir.write("camera.jpeg", &jpeg_with_app1(pixels, &exif_payload(None)));
+        let meta = read_metadata(&path, &parsers()).unwrap();
+        assert_eq!(meta.parser.as_deref(), Some("photo"));
+        assert_eq!(field(&meta, "Kamera").as_deref(), Some("Fixture Camera"));
+        assert_eq!(field(&meta, "Dimensions").as_deref(), Some("5 × 10"));
+        assert_eq!(field(&meta, "Aperture").as_deref(), Some("f/5.6"));
+        assert_eq!(field(&meta, "Shutter Speed").as_deref(), Some("1/400"));
+        assert_eq!(field(&meta, "ISO").as_deref(), Some("200"));
+        assert_eq!(field(&meta, "Focal Length").as_deref(), Some("200 mm"));
     }
 
     fn field(meta: &Metadata, label: &str) -> Option<String> {
