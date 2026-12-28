@@ -4,6 +4,31 @@ All notable changes to comruvi (ComfyUI Rust Viewer) are documented here.
 
 ## Unreleased
 
+## 0.1.7-beta — 2026-12-28
+
+### Added
+
+- The thumbnail grid supports Ctrl/Shift range and toggle selection and Ctrl+A.
+  Filtering keeps visible selections and excludes hidden files from drags.
+- On Windows, drag one or more original images directly into Explorer or other
+  apps without holding Shift. Explorer negotiates copy or move; Filmstrip and
+  the viewer also offer a **Drag file** handle for the current image.
+
+### Fixed
+
+- Translators now use their configured PNG text chunk for node matching and field
+  extraction. Older metadata indexes are rebuilt as folders are opened, without
+  losing saved display rotations.
+- Settings are parsed as TOML and replaced only after a complete save. An unreadable
+  or invalid configuration is left untouched.
+
+### Changed
+
+- Superseded previews skip remaining pixel processing after the current decode stage.
+  Rotating an image regenerates its thumbnail in the background, including during
+  a bulk thumbnail rebuild.
+- **Full meta** parses embedded JSON when loading the selected image, not on every frame.
+
 ## 0.1.6-beta — 2026-12-22
 
 ### Fixed

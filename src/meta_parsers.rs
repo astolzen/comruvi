@@ -10,6 +10,7 @@
 //! (same idea as `.thumbnails/`).
 
 use std::{
+    cell::OnceCell,
     collections::BTreeMap,
     fs,
     io::{BufReader, Read, Seek},
@@ -96,7 +97,7 @@ pub struct ImageMetaBag {
     pub exif: BTreeMap<String, String>,
     /// Flattened XMP properties from JPEG APP1 / sidecar (`dc:subject`, `xmp:Rating`, …).
     pub xmp: BTreeMap<String, String>,
-    pub prompt_nodes: Option<serde_json::Map<String, Value>>,
+    chunk_nodes: BTreeMap<String, OnceCell<Option<Value>>>,
 }
 
 #[derive(Default)]
@@ -150,7 +151,9 @@ pub struct CachedImageMeta {
     pub has_workflow: Option<bool>,
 }
 
-pub const METADATA_CACHE_VERSION: u32 = 4;
+pub const METADATA_CACHE_VERSION: u32 = 5;
+/// Legacy cache versions from here on have a real display orientation.
+pub const ORIENTATION_CACHE_VERSION: u32 = 3;
 
 fn raw_search_blob(raw: &[(String, String)]) -> String {
     raw.iter()
@@ -298,7 +301,7 @@ pub fn write_image_metadata_cache_file(image: &Path, parsers: &[ParserConfig]) -
     // and the sidecar already carries a real orientation (v3+).
     let orientation = load_cached_image_meta_file(image)
         .filter(|cached| {
-            cached.version >= METADATA_CACHE_VERSION
+            cached.version >= ORIENTATION_CACHE_VERSION
                 && cached.source_mtime == mtime
                 && cached.source_size == size
         })
@@ -416,14 +419,8 @@ fn collect_bag(path: &Path) -> Result<ImageMetaBag> {
     let mut bag = ImageMetaBag { extension: ext.clone(), ..Default::default() };
 
     if ext == "png" {
-        for (key, value) in png_text_chunks(path)? {
-            if key == "prompt" {
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&value) {
-                    bag.prompt_nodes = Some(map);
-                }
-            }
-            bag.text.insert(key, value);
-        }
+        bag.text.extend(png_text_chunks(path)?);
+        bag.chunk_nodes.extend(bag.text.keys().map(|key| (key.clone(), OnceCell::new())));
     } else if matches!(ext.as_str(), "jpg" | "jpeg") {
         bag.exif = read_exif_map(path)?;
         bag.xmp = crate::xmp_jpeg::load_xmp_map(path).unwrap_or_default();
@@ -487,13 +484,15 @@ fn lookup_map<'a>(map: &'a BTreeMap<String, String>, needle: &str) -> Option<&'a
     None
 }
 
-fn nodes_for_chunk<'a>(bag: &'a ImageMetaBag, chunk: &str) -> Option<&'a serde_json::Map<String, Value>> {
-    if chunk == "prompt" { return bag.prompt_nodes.as_ref(); }
+fn json_for_chunk<'a>(bag: &'a ImageMetaBag, chunk: &str) -> Option<&'a Value> {
     let text = bag.text.get(chunk)?;
-    match serde_json::from_str::<Value>(text).ok()? {
-        Value::Object(_) => bag.prompt_nodes.as_ref(), // only prompt is cached; fall through
-        _ => None,
-    }
+    bag.chunk_nodes.get(chunk)?
+        .get_or_init(|| serde_json::from_str(text).ok())
+        .as_ref()
+}
+
+fn nodes_for_chunk<'a>(bag: &'a ImageMetaBag, chunk: &str) -> Option<&'a serde_json::Map<String, Value>> {
+    json_for_chunk(bag, chunk)?.as_object()
 }
 
 fn node_matches(node: &Value, class: Option<&str>, title: Option<&str>, title_contains: Option<&str>) -> bool {
@@ -546,9 +545,13 @@ fn apply_parser(parser: &ParserConfig, bag: &ImageMetaBag, fields: &mut Vec<(Str
         }
     }
 
-    if parser.builtin.as_deref() == Some("comfy_prompt") {
-        if let Some(prompt) = bag.text.get(&parser.chunk) {
-            comfy_prompt_fields(prompt, fields);
+    if parser.builtin.as_deref() == Some("comfy_prompt")
+        && let Some(prompt) = bag.text.get(&parser.chunk)
+    {
+        match json_for_chunk(bag, &parser.chunk) {
+            Some(Value::Object(nodes)) => comfy_prompt_fields(nodes, fields),
+            None => fields.push(("ComfyUI prompt".into(), prompt.clone())),
+            _ => {}
         }
     }
 }
@@ -696,12 +699,7 @@ fn krea2_regional_regions(inputs: &serde_json::Map<String, Value>) -> Vec<String
         .collect()
 }
 
-fn comfy_prompt_fields(prompt: &str, fields: &mut Vec<(String, String)>) {
-    let Ok(nodes) = serde_json::from_str::<Value>(prompt) else {
-        fields.push(("ComfyUI prompt".into(), prompt.into()));
-        return;
-    };
-    let Some(map) = nodes.as_object() else { return; };
+fn comfy_prompt_fields(map: &serde_json::Map<String, Value>, fields: &mut Vec<(String, String)>) {
 
     let mut positive_nodes = Vec::new();
     let mut negative_nodes = Vec::new();
@@ -1132,6 +1130,40 @@ mod tests {
         ] {
             let path = prompt_png(&dir, &format!("{name}.png"), json!({"1": node}));
             assert_eq!(read_metadata(&path, &parsers).unwrap().parser.as_deref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn custom_chunk_graph_triggers_and_extracts_fields() {
+        let dir = TempDir::new(&std::env::temp_dir());
+        let translator: ParserConfig = toml::from_str(r#"
+            name = "custom"
+            chunk = "custom_graph"
+            [[trigger]]
+            node_class = "CLIPTextEncode"
+            node_title = "Positive"
+            [[field]]
+            label = "Positive Prompt"
+            node_class = "CLIPTextEncode"
+            input = "text"
+        "#).unwrap();
+        let graph = |text| json!({"1": {"class_type": "CLIPTextEncode",
+            "_meta": {"title": "Positive"}, "inputs": {"text": text}}});
+        let custom = format!("custom_graph\0{}", graph("correct"));
+        let prompt = format!("prompt\0{}", graph("wrong"));
+        for (index, (chunk, with_prompt, expected)) in [
+            (custom.as_bytes(), false, Some("correct")),
+            (custom.as_bytes(), true, Some("correct")),
+            (b"custom_graph\0not JSON".as_slice(), true, None),
+            (b"custom_graph\0[]".as_slice(), true, None),
+        ].into_iter().enumerate() {
+            let mut chunks = vec![(b"tEXt", chunk)];
+            if with_prompt { chunks.push((b"tEXt", prompt.as_bytes())); }
+            let png = png_with_chunks(&image::DynamicImage::new_rgb8(1, 1), &chunks);
+            let path = dir.write(&format!("custom-{index}.png"), &png);
+            let meta = read_metadata(&path, std::slice::from_ref(&translator)).unwrap();
+            assert_eq!(meta.parser.as_deref(), expected.map(|_| "custom"));
+            assert_eq!(field(&meta, "Positive Prompt").as_deref(), expected);
         }
     }
 

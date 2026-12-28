@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::meta_parsers::{
     exif_orientation, exif_to_quarter_turns, load_cached_image_meta_file, metadata_cache_path,
     read_metadata, source_stamp, write_cached_image_meta_file, write_image_metadata_cache_file, CachedImageMeta,
-    ParserConfig, METADATA_CACHE_VERSION,
+    ParserConfig, METADATA_CACHE_VERSION, ORIENTATION_CACHE_VERSION,
 };
 
 pub const SCHEMA_VERSION: i32 = 3;
@@ -109,13 +109,7 @@ impl ThumbnailMode {
     }
 }
 
-/// Resolve the on-disk thumbnail path for `image` under the chosen storage mode.
-pub fn thumbnail_path_for(image: &Path, mode: ThumbnailMode, central_root: &Path) -> PathBuf {
-    let (mtime, size) = source_stamp(image).unwrap_or((0, 0));
-    thumbnail_path_for_stamp(image, mode, central_root, mtime, size)
-}
-
-/// Like [`thumbnail_path_for`], but reuses a known mtime/size (avoids a network stat).
+/// Resolve the thumbnail path with a known source stamp (no additional stat).
 pub fn thumbnail_path_for_stamp(
     image: &Path,
     mode: ThumbnailMode,
@@ -325,7 +319,7 @@ impl MetaStore {
                 let orientation = self
                     .load_with_stamp(image, mtime, size)
                     .filter(|cached| {
-                        cached.version >= METADATA_CACHE_VERSION
+                        cached.version >= ORIENTATION_CACHE_VERSION
                             && cached.source_mtime == mtime
                             && cached.source_size == size
                     })
@@ -358,9 +352,14 @@ impl MetaStore {
     }
 
     pub fn display_orientation(&self, image: &Path) -> u8 {
-        source_stamp(image)
-            .ok()
-            .and_then(|(mtime, size)| self.stored_orientation(image, mtime, size))
+        match source_stamp(image) {
+            Ok(stamp) => self.display_orientation_with_stamp(image, stamp),
+            Err(_) => exif_to_quarter_turns(exif_orientation(image)),
+        }
+    }
+
+    pub fn display_orientation_with_stamp(&self, image: &Path, (mtime, size): (u64, u64)) -> u8 {
+        self.stored_orientation(image, mtime, size)
             .map(|orientation| orientation % 4)
             .unwrap_or_else(|| exif_to_quarter_turns(exif_orientation(image)))
     }
@@ -376,7 +375,7 @@ impl MetaStore {
                     return Some(saved.orientation);
                 }
                 let cached = load_cached_image_meta_file(image)?;
-                (cached.version >= METADATA_CACHE_VERSION
+                (cached.version >= ORIENTATION_CACHE_VERSION
                     && cached.source_mtime == mtime
                     && cached.source_size == size)
                     .then_some(cached.orientation)
@@ -391,7 +390,7 @@ impl MetaStore {
                         (SELECT orientation FROM orientation_overrides WHERE image_id = ?1),
                         (SELECT orientation FROM images WHERE id = ?1 AND cache_version >= ?2)
                     )",
-                    params![id, METADATA_CACHE_VERSION],
+                    params![id, ORIENTATION_CACHE_VERSION],
                     |row| row.get::<_, Option<u8>>(0),
                 )
                 .ok()?
@@ -400,9 +399,13 @@ impl MetaStore {
     }
 
     /// Persist a display rotation without creating or changing any indexed metadata.
+    #[cfg(test)]
     pub fn set_orientation(&self, image: &Path, orientation: u8) -> Result<()> {
+        self.set_orientation_with_stamp(image, orientation, source_stamp(image)?)
+    }
+
+    pub fn set_orientation_with_stamp(&self, image: &Path, orientation: u8, (mtime, size): (u64, u64)) -> Result<()> {
         let orientation = orientation % 4;
-        let (mtime, size) = source_stamp(image)?;
         match &self.backend {
             Backend::Files => {
                 let dest = orientation_override_path(image);
@@ -775,6 +778,25 @@ mod tests {
             assert_eq!(cached.orientation, 2);
             assert_eq!(cached.has_workflow, Some(true));
             assert!(!store.is_stale(image));
+        });
+    }
+
+    #[test]
+    fn reindexing_legacy_metadata_preserves_rotation() {
+        with_backends("reindex-legacy", |store, image| {
+            store.write_image_cache(image, &[]).unwrap();
+            let mut cached = store.load(image).unwrap();
+            cached.version = METADATA_CACHE_VERSION - 1;
+            cached.orientation = 2;
+            store.write(image, &cached).unwrap();
+
+            assert!(store.is_stale(image));
+            assert_eq!(store.display_orientation(image), 2);
+            store.write_image_cache(image, &[]).unwrap();
+            assert_eq!(store.load_fresh(image).unwrap().orientation, 2);
+            store.set_orientation(image, 3).unwrap();
+            store.write_image_cache(image, &[]).unwrap();
+            assert_eq!(store.display_orientation(image), 3);
         });
     }
 

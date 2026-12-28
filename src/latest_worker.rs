@@ -8,6 +8,11 @@ use std::sync::{
 pub struct Cancellation(AtomicBool);
 
 impl Cancellation {
+    #[cfg(test)]
+    pub fn cancelled() -> Self {
+        Self(AtomicBool::new(true))
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }

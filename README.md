@@ -31,9 +31,9 @@ powershell -ExecutionPolicy Bypass -File .\installer\pack-windows.ps1
 **MSI:** `dist/comruvi-<version>-windows-x64.msi`
 
 ```powershell
-msiexec /i dist\comruvi-0.1.6-windows-x64.msi
+msiexec /i dist\comruvi-0.1.7-windows-x64.msi
 # quiet, keep existing config/parsers:
-msiexec /i dist\comruvi-0.1.6-windows-x64.msi CONFLICTACTION=Keep /qn
+msiexec /i dist\comruvi-0.1.7-windows-x64.msi CONFLICTACTION=Keep /qn
 ```
 
 The installer shows a beta warning (Next/Cancel), then a single **AGPL-3.0**
@@ -104,14 +104,25 @@ Supported input formats in this beta release are PNG, JPG, and JPEG.
   wheel scrolling does not snap back to the selection.
 - The open folder is watched for new or removed images so the view updates while
   comruvi is running.
-- **Shift+drag** a thumbnail (or the filmstrip / viewer image) into an open
-  ComfyUI browser window to open a tab with the embedded workflow — same as
-  dropping from Explorer or Digikam.
+- In **Thumbnails**, click to select one image, **Ctrl+click** to toggle an
+  image, **Shift+click** to select a range, or **Ctrl+Shift+click** to add a
+  range. **Ctrl+A** selects all visible images. Filters keep selected images
+  that still match and deselect hidden ones; ranges use the displayed order.
+- On **Windows**, drag any selected thumbnail to drag the whole selection, or
+  drag an unselected thumbnail to drag just that file. No modifier is needed
+  to start. Explorer uses its normal default drop action; hold **Ctrl** while
+  dragging to copy or **Shift** to move. The originals are also available to
+  application targets: drag a single image into ComfyUI to open its embedded
+  workflow, just as from Explorer. In Filmstrip and the separate viewer, use
+  the **Drag file** handle to drag the current image without affecting panning
+  (**Shift+drag** on the large preview still works as a shortcut). On Linux,
+  drag-out opens the source folder instead; other platforms can use their file
+  manager.
 - In the filmstrip image and separate viewer, scroll the mouse wheel or press
   **Up/Down** to zoom, and drag with the mouse to pan. Press **0** to reset to fit
   window or **1** for 100% (actual-pixel) zoom. Press **3** / **2** to rotate the
   view 90° clockwise / counterclockwise (saves a display override and updates the
-  thumbnail; the original file is unchanged). Filmstrip mode shows the current
+  thumbnail in the background; the original file is unchanged). Filmstrip mode shows the current
   zoom level in the top toolbar.
 - The metadata pane is driven by **translator** files: each image is matched to a
   parser config by a trigger, then the right pane shows the configured fields.
@@ -124,12 +135,14 @@ Supported input formats in this beta release are PNG, JPG, and JPEG.
 
 comruvi creates a readable TOML configuration at
 `~/.config/comruvi/config.toml` (on Windows, `%USERPROFILE%\.config\comruvi\config.toml`).
-It records `version = 0.16`, the last opened folder, `parserdir` (directory of
+It records `version = 0.17`, the last opened folder, `parserdir` (directory of
 translator files), `metadata` / `metadata_db` / `thumbnails` /
 `thumbnail_folder` (see below), and up to ten favorites as `quick0` through
 `quick9`; unused quick keys are omitted. It also writes the reserved future
 settings `thumbnailsize`, `fonttype`, `fontsize`, and `displaymode`. The lower
 part of the Folders pane provides controls to add, select, and remove favorites.
+If the file cannot be read or contains invalid TOML, comruvi uses defaults for
+that session without overwriting it. Fix the file and restart to save settings again.
 
 ### Metadata and thumbnail storage
 
@@ -196,8 +209,7 @@ Comruvi is an independed project and not affiliated with ComfyUI. It does neithe
 
 ## Current status
 
-**0.1.6 beta.** The thumbnail grid and filmstrip draw only visible items, and
-folder scans, filters, and image previews run in the background. This release
-also fixes indexing retries, live folder updates, and rotation and selection
-handling, and reads uncompressed PNG `iTXt` metadata. See
-[CHANGELOG.md](CHANGELOG.md) for all changes.
+**0.1.7 beta.** The thumbnail grid supports multi-selection with active filters
+and native Windows drag-out to Explorer and other applications. This release
+also fixes custom metadata chunks, saves settings atomically, and rebuilds
+rotated thumbnails in the background. See [CHANGELOG.md](CHANGELOG.md) for all changes.

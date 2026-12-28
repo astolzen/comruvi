@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod atomic_file;
 mod file_drag;
 mod meta_parsers;
 mod meta_store;
@@ -7,6 +8,8 @@ mod ui_icons;
 mod jpeg_thumb;
 mod xmp_jpeg;
 mod thumbnail_cache;
+mod thumbnail_jobs;
+mod thumbnail_selection;
 mod latest_worker;
 #[cfg(test)]
 mod test_fixtures;
@@ -16,6 +19,7 @@ mod baseline;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -28,11 +32,13 @@ use std::{
 use anyhow::{Context, Result};
 use arboard::Clipboard;
 use eframe::egui::{self, ColorImage, Context as EguiContext, Image, ScrollArea, TextureHandle, TextureOptions, Vec2};
-use meta_parsers::{default_parser_dir, is_workflow_key, load_parsers, png_text_chunks, read_metadata, Metadata, ParserConfig};
+use meta_parsers::{default_parser_dir, is_workflow_key, load_parsers, png_text_chunks, read_metadata, source_stamp, Metadata, ParserConfig};
 use meta_store::{
-    default_metadata_db_path, default_thumbnail_folder, thumbnail_path_for,
-    thumbnail_path_for_stamp, MetaStore, MetadataMode, ThumbnailMode,
+    default_metadata_db_path, default_thumbnail_folder, thumbnail_path_for_stamp, MetaStore,
+    MetadataMode, ThumbnailMode,
 };
+use thumbnail_jobs::{RotationThumbnail, RotationThumbnails, ThumbnailWriter};
+use thumbnail_selection::ThumbnailSelection;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use latest_worker::{Cancellation, LatestWorker};
 
@@ -224,6 +230,9 @@ impl Selection {
     }
 }
 
+// Mirrors Metadata::raw for the currently displayed full-metadata result.
+type RawJson = Vec<Option<serde_json::Value>>;
+
 struct App {
     folder: PathBuf, tree_root: PathBuf,
     /// All images in the folder (unfiltered).
@@ -235,21 +244,25 @@ struct App {
     filter_worker: LatestWorker<Vec<Entry>>,
     filter_due: Option<Instant>,
     filter_fallback: bool,
-    selected: Option<Selection>, mode: Mode,
+    selected: Option<Selection>,
+    thumbnail_selection: ThumbnailSelection,
+    mode: Mode,
     show_tree: bool, show_info: bool, show_full_meta: bool,
     viewer_open: bool, about_open: bool, config_open: bool,
     thumb_cache: thumbnail_cache::ThumbnailCache,
+    thumbnail_writer: ThumbnailWriter,
+    rotation_thumbnails: RotationThumbnails,
     /// Replaced sources whose old on-disk thumbnail must not be shown.
     stale_thumbnails: BTreeSet<PathBuf>,
     /// Rebuild replaced sources even if their second-resolution metadata keys match.
     metadata_refresh_paths: BTreeSet<PathBuf>,
     image_texture: Option<TextureHandle>, about_icon: Option<TextureHandle>,
-    preview_worker: LatestWorker<Result<ColorImage>>,
+    preview_worker: LatestWorker<Result<Option<ColorImage>>>,
     preview_requested: bool,
     preview_error: Option<String>,
-    selection_meta_worker: LatestWorker<Metadata>,
-    metadata: Metadata, notice: Option<String>, config: Config,
-    parsers: Vec<ParserConfig>,
+    selection_meta_worker: LatestWorker<(Metadata, RawJson)>,
+    metadata: Metadata, raw_json: RawJson, notice: Option<String>, config: Config,
+    parsers: Arc<Vec<ParserConfig>>,
     /// Last laid-out thumbnail grid column count (for Up/Down row navigation).
     thumb_columns: usize,
     /// Cached subdirectory listings for the folder tree (path → children).
@@ -261,8 +274,8 @@ struct App {
     /// Background "what is missing?" scan so load_folder does not stat every file on the UI thread.
     cache_check_job: Option<CacheCheckJob>,
     film_view: ViewTransform, viewer_view: ViewTransform,
-    /// When set, start an OS file drag after the UI pass (needs the eframe window handle).
-    pending_file_drag: Option<PathBuf>,
+    /// Start native drag-out after drawing the UI (the OS drag loop blocks).
+    pending_file_drag: Vec<PathBuf>,
     /// Scroll the selected thumb into view once (arrow / Home / End navigation only).
     scroll_selection_into_view: bool,
     /// Live folder watcher (non-recursive) for the current image folder.
@@ -389,8 +402,7 @@ struct ViewTransform { scale: Option<f32>, pan: Vec2 }
 impl ViewTransform { fn reset(&mut self) { self.scale = None; self.pan = Vec2::ZERO; } }
 #[derive(Clone, Copy, PartialEq)] enum Mode { Thumbnails, Filmstrip }
 
-/// The deliberately small, dependency-free TOML representation keeps preferences
-/// portable and readable at `~/.config/comruvi/config.toml`.
+/// User preferences at `~/.config/comruvi/config.toml`.
 #[derive(Clone)]
 struct Config {
     favorites: Vec<PathBuf>, lastfolder: Option<PathBuf>,
@@ -404,6 +416,8 @@ struct Config {
     thumbnails: ThumbnailMode,
     /// Root folder when `thumbnails = central`.
     thumbnail_folder: PathBuf,
+    /// Never overwrite a file we could not read or parse on startup.
+    load_error: Option<String>,
 }
 impl Config {
     fn defaults() -> Self {
@@ -414,6 +428,7 @@ impl Config {
             metadata_db: default_metadata_db_path(),
             thumbnails: ThumbnailMode::Central,
             thumbnail_folder: default_thumbnail_folder(),
+            load_error: None,
         }
     }
     fn path() -> PathBuf {
@@ -421,54 +436,83 @@ impl Config {
             .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
             .join(".config").join("comruvi").join("config.toml")
     }
-    fn load() -> Self {
-        let mut config = Self::defaults();
-        let Ok(contents) = fs::read_to_string(Self::path()) else { return config; };
-        for line in contents.lines() {
-            let Some((key, raw_value)) = line.split_once('=') else { continue; };
-            let key = key.trim(); let value = raw_value.trim().trim_matches('"').replace("\\\\", "\\").replace("\\\"", "\"");
-            match key {
-                "lastfolder" => if !value.is_empty() { config.lastfolder = Some(PathBuf::from(value)); },
-                "thumbnailsize" => config.thumbnailsize = value,
-                "fonttype" => config.fonttype = value,
-                "fontsize" => if let Ok(size) = value.parse() { config.fontsize = size; },
-                "displaymode" => config.displaymode = value,
-                "parserdir" => if !value.is_empty() { config.parserdir = PathBuf::from(value); },
-                "metadata" => config.metadata = MetadataMode::parse(&value),
-                "metadata_db" => if !value.is_empty() { config.metadata_db = PathBuf::from(value); },
-                "thumbnails" => config.thumbnails = ThumbnailMode::parse(&value),
-                "thumbnail_folder" => if !value.is_empty() { config.thumbnail_folder = PathBuf::from(value); },
-                _ if key.starts_with("quick") && key[5..].parse::<usize>().is_ok_and(|index| index < 10) && !value.is_empty() => config.favorites.push(PathBuf::from(value)),
-                _ => {}
-            }
-        }
-        config.favorites.truncate(10);
-        config
-    }
-    fn save(&self) -> Result<()> {
-        let path = Self::path();
-        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
-        let quote = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
-        let mut contents = format!(
-            "version = {CONFIG_VERSION}\nthumbnailsize = \"{}\"\nfonttype = \"{}\"\nfontsize = {}\ndisplaymode = \"{}\"\nparserdir = \"{}\"\nmetadata = \"{}\"\nmetadata_db = \"{}\"\nthumbnails = \"{}\"\nthumbnail_folder = \"{}\"\n",
-            quote(&self.thumbnailsize),
-            quote(&self.fonttype),
-            self.fontsize,
-            quote(&self.displaymode),
-            quote(&self.parserdir.to_string_lossy()),
-            self.metadata.as_str(),
-            quote(&self.metadata_db.to_string_lossy()),
-            self.thumbnails.as_str(),
-            quote(&self.thumbnail_folder.to_string_lossy()),
-        );
-        if let Some(folder) = &self.lastfolder { contents.push_str(&format!("lastfolder = \"{}\"\n", quote(&folder.to_string_lossy()))); }
-        for (index, favorite) in self.favorites.iter().take(10).enumerate() { contents.push_str(&format!("quick{index} = \"{}\"\n", quote(&favorite.to_string_lossy()))); }
-        fs::write(path, contents)?;
-        Ok(())
+    fn load(path: &Path) -> Self {
+        let result = match fs::read_to_string(path) {
+            Ok(contents) => Self::from_toml(&contents),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Self::defaults(),
+            Err(error) => Err(error.into()),
+        };
+        result.unwrap_or_else(|error| Self {
+            load_error: Some(format!("Could not load {}: {error:#}. Settings will not be overwritten.", path.display())),
+            ..Self::defaults()
+        })
     }
 
-    fn thumb_path(&self, image: &Path) -> PathBuf {
-        thumbnail_path_for(image, self.thumbnails, &self.thumbnail_folder)
+    fn from_toml(contents: &str) -> Result<Self> {
+        let table: toml::Table = toml::from_str(contents)?;
+        let text = |key: &str| -> Result<Option<&str>> {
+            table.get(key).map(|value| value.as_str().with_context(|| format!("{key} must be a string"))).transpose()
+        };
+        let path = |key: &str| Ok::<_, anyhow::Error>(text(key)?.filter(|value| !value.is_empty()).map(PathBuf::from));
+        let mut config = Self::defaults();
+        config.lastfolder = path("lastfolder")?;
+        config.thumbnailsize = text("thumbnailsize")?.map(str::to_owned).unwrap_or(config.thumbnailsize);
+        config.fonttype = text("fonttype")?.map(str::to_owned).unwrap_or(config.fonttype);
+        config.displaymode = text("displaymode")?.map(str::to_owned).unwrap_or(config.displaymode);
+        if let Some(size) = table.get("fontsize") {
+            config.fontsize = size.as_integer().and_then(|size| u32::try_from(size).ok())
+                .context("fontsize must be a non-negative integer within range")?;
+        }
+        config.parserdir = path("parserdir")?.unwrap_or(config.parserdir);
+        config.metadata = text("metadata")?.map(MetadataMode::parse).unwrap_or(config.metadata);
+        config.metadata_db = path("metadata_db")?.unwrap_or(config.metadata_db);
+        config.thumbnails = text("thumbnails")?.map(ThumbnailMode::parse).unwrap_or(config.thumbnails);
+        config.thumbnail_folder = path("thumbnail_folder")?.unwrap_or(config.thumbnail_folder);
+        for index in 0..10 {
+            if let Some(favorite) = path(&format!("quick{index}"))? {
+                config.favorites.push(favorite);
+            }
+        }
+        Ok(config)
+    }
+
+    fn to_toml(&self) -> Result<String> {
+        let mut table = toml::Table::new();
+        for (key, value) in [
+            ("thumbnailsize", self.thumbnailsize.as_str().into()),
+            ("fonttype", self.fonttype.as_str().into()),
+            ("displaymode", self.displaymode.as_str().into()),
+            ("parserdir", self.parserdir.to_string_lossy()),
+            ("metadata", self.metadata.as_str().into()),
+            ("metadata_db", self.metadata_db.to_string_lossy()),
+            ("thumbnails", self.thumbnails.as_str().into()),
+            ("thumbnail_folder", self.thumbnail_folder.to_string_lossy()),
+        ] {
+            table.insert(key.into(), toml::Value::String(value.into_owned()));
+        }
+        table.insert("fontsize".into(), toml::Value::Integer(self.fontsize.into()));
+        if let Some(folder) = &self.lastfolder {
+            table.insert("lastfolder".into(), folder.to_string_lossy().into_owned().into());
+        }
+        for (index, favorite) in self.favorites.iter().take(10).enumerate() {
+            table.insert(format!("quick{index}"), favorite.to_string_lossy().into_owned().into());
+        }
+        // Keep the version spelling generated from VERSION, including trailing zeros.
+        Ok(format!("version = {CONFIG_VERSION}\n{}", toml::to_string(&table)?))
+    }
+
+    fn save(&self) -> Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(error) = &self.load_error { anyhow::bail!("{error}"); }
+        let contents = self.to_toml()?;
+        atomic_file::replace(path, |file| {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })
     }
 
     fn thumb_path_for_entry(&self, entry: &Entry) -> PathBuf {
@@ -493,7 +537,7 @@ impl Config {
 
 impl App {
     fn new(launch: LaunchRequest, instance: single_instance::SingleInstance, ctx: EguiContext) -> Self {
-        let config = Config::load();
+        let config = Config::load(&Config::path());
         // Drop a stale hand-off from a previous crash so we do not reopen it cold.
         let _ = fs::remove_file(open_request_path());
         let folder = if launch.from_cli {
@@ -527,27 +571,29 @@ impl App {
                 )
             }
         };
-        let notice = match (parser_notice, meta_notice) {
-            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let notices: Vec<_> = [config.load_error.clone(), parser_notice, meta_notice].into_iter().flatten().collect();
+        let notice = (!notices.is_empty()).then(|| notices.join("; "));
+        let thumbnail_writer = ThumbnailWriter::default();
         let mut app = Self {
             tree_root: folder.clone(), folder,
-            all_entries: Arc::default(), entries: Arc::default(), selected: None, mode: Mode::Thumbnails,
+            all_entries: Arc::default(), entries: Arc::default(), selected: None,
+            thumbnail_selection: ThumbnailSelection::default(), mode: Mode::Thumbnails,
             folder_scan: LatestWorker::new(ctx.clone()), tree_scan: LatestWorker::new(ctx.clone()),
             filter_worker: LatestWorker::new(ctx.clone()), filter_due: None, filter_fallback: false,
             preview_worker: LatestWorker::new(ctx.clone()), preview_requested: false, preview_error: None,
             selection_meta_worker: LatestWorker::new(ctx.clone()),
             show_tree: true, show_info: true, show_full_meta: false,
             viewer_open: false, about_open: false, config_open: false,
+            rotation_thumbnails: RotationThumbnails::new(ctx.clone(), thumbnail_writer.clone()),
+            thumbnail_writer,
             thumb_cache: thumbnail_cache::ThumbnailCache::new(ctx),
             stale_thumbnails: BTreeSet::new(), metadata_refresh_paths: BTreeSet::new(),
-            image_texture: None, about_icon: None, metadata: Metadata::default(), notice, config, parsers,
+            image_texture: None, about_icon: None, metadata: Metadata::default(), raw_json: Vec::new(),
+            notice, config, parsers: Arc::new(parsers),
             thumb_columns: 1, folder_children: BTreeMap::new(), folder_open: BTreeMap::new(),
             thumbnail_job: None, metadata_job: None, cache_check_job: None,
             film_view: ViewTransform::default(), viewer_view: ViewTransform::default(),
-            pending_file_drag: None, scroll_selection_into_view: false,
+            pending_file_drag: Vec::new(), scroll_selection_into_view: false,
             folder_watcher: None, folder_events: None, watched_folder: None, folder_dirty_since: None,
             _instance: instance,
             pending_external_open: None,
@@ -560,7 +606,9 @@ impl App {
         app.pending_external_open = pending_external_open;
         // Create/update the config on first launch as well, so every documented
         // placeholder has a stable default value.
-        app.remember_folder();
+        if app.config.load_error.is_none() {
+            app.remember_folder();
+        }
         app
     }
 
@@ -635,9 +683,12 @@ impl App {
         self.all_entries = Arc::default();
         self.entries = Arc::default();
         self.selected = None;
+        self.thumbnail_selection.clear();
+        self.scroll_selection_into_view = false;
         self.invalidate_preview();
         self.selection_meta_worker.cancel();
         self.metadata = Metadata::default();
+        self.raw_json.clear();
         self.thumb_cache.clear();
         self.stale_thumbnails.clear();
         self.metadata_refresh_paths.clear();
@@ -781,12 +832,14 @@ impl App {
             let fallback = std::mem::take(&mut self.filter_fallback);
             self.install_entries(Arc::new(entries), fallback.then_some(ctx));
         }
-        if let Some(metadata) = self.selection_meta_worker.take_result() {
+        if let Some((metadata, raw_json)) = self.selection_meta_worker.take_result() {
             self.metadata = metadata;
+            self.raw_json = raw_json;
         }
         if let Some(image) = self.preview_worker.take_result() {
             match image {
-                Ok(image) => {
+                Ok(None) => {}
+                Ok(Some(image)) => {
                     let limit = ctx.input(|input| input.max_texture_side);
                     if image.size.iter().any(|&side| side > limit) {
                         self.preview_error = Some(format!("Image exceeds the graphics device's {limit}px texture limit."));
@@ -800,18 +853,17 @@ impl App {
     }
 
     fn install_entries(&mut self, entries: Arc<Vec<Entry>>, ctx: Option<&EguiContext>) {
+        self.thumbnail_selection.retain_visible(&entries);
         self.entries = entries;
         if let Some(selected) = &mut self.selected {
             if let Some(index) = selected.index_in(&self.entries) {
                 selected.index = index;
-            } else if let Some(ctx) = ctx.filter(|_| !self.entries.is_empty()) {
+            } else if let Some(index) = self.thumbnail_selection.first_index(&self.entries) {
+                self.focus_selection(Some(index));
+            } else if let Some(ctx) = ctx.filter(|_| self.mode == Mode::Filmstrip && !self.entries.is_empty()) {
                 self.select(0, ctx);
             } else {
-                self.selected = None;
-                self.invalidate_preview();
-                self.selection_meta_worker.cancel();
-                self.metadata = Metadata::default();
-                self.viewer_open = false;
+                self.focus_selection(None);
             }
         }
     }
@@ -895,18 +947,45 @@ impl App {
         None
     }
     fn select(&mut self, index: usize, ctx: &EguiContext) {
-        let path = &self.entries[index].path;
-        if let Some(selected) = &mut self.selected {
-            if &selected.path == path {
+        self.thumbnail_selection.select_one(&self.entries[index].path);
+        self.focus_selection(Some(index));
+        ctx.request_repaint();
+    }
+
+    fn focus_selection(&mut self, index: Option<usize>) {
+        if let Some(index) = index {
+            let path = &self.entries[index].path;
+            if let Some(selected) = &mut self.selected && &selected.path == path {
                 selected.index = index;
                 return;
             }
+            self.selected = Some(Selection { path: path.clone(), index });
+        } else {
+            self.selected = None;
+            self.selection_meta_worker.cancel();
+            self.metadata = Metadata::default();
+            self.raw_json.clear();
+            self.viewer_open = false;
         }
-        self.selected = Some(Selection { path: path.clone(), index });
         self.invalidate_preview();
-        self.film_view.reset(); self.viewer_view.reset();
-        self.refresh_selection_metadata();
+        self.film_view.reset();
+        self.viewer_view.reset();
+        if index.is_some() { self.refresh_selection_metadata(); }
+    }
+
+    fn click_thumbnail(&mut self, index: usize, modifiers: egui::Modifiers, ctx: &EguiContext) {
+        let primary = self.selected_index();
+        let next = self.thumbnail_selection.click(&self.entries, index, primary, modifiers.command, modifiers.shift);
+        self.focus_selection(next);
         ctx.request_repaint();
+    }
+
+    fn drag_thumbnail(&mut self, index: usize, ctx: &EguiContext) {
+        if self.mode == Mode::Filmstrip || !self.thumbnail_selection.contains(&self.entries[index].path) {
+            self.select(index, ctx);
+        }
+        let paths = self.thumbnail_selection.drag_paths(&self.entries, index);
+        self.queue_file_drag(paths, ctx);
     }
 
     fn refresh_selection_metadata(&mut self) {
@@ -916,21 +995,23 @@ impl App {
         let use_cache = !self.metadata_refresh_paths.contains(&path) && !full;
         let indexing = !full && self.metadata_job.is_some();
         let store = Arc::clone(&self.meta_store);
-        let parsers = self.parsers.clone();
+        let parsers = Arc::clone(&self.parsers);
         self.metadata = metadata_status(&file, "Loading metadata…");
+        self.raw_json.clear();
         self.selection_meta_worker.submit(move |cancel| {
-            if use_cache {
-                if let Some(cached) = store.load_fresh(&path) {
-                    return Metadata {
-                        fields: cached.fields, raw: Vec::new(), parser: cached.parser,
-                        has_workflow: cached.has_workflow,
-                    };
-                }
+            if use_cache && let Some(cached) = store.load_fresh(&path) {
+                let metadata = Metadata {
+                    fields: cached.fields, raw: Vec::new(), parser: cached.parser,
+                    has_workflow: cached.has_workflow,
+                };
+                return (metadata, Vec::new());
             }
             if indexing || cancel.is_cancelled() {
-                return metadata_status(&file, "Indexing metadata…");
+                return (metadata_status(&file, "Indexing metadata…"), Vec::new());
             }
-            read_metadata(&path, &parsers).unwrap_or_else(|error| Metadata::error(error.to_string()))
+            let metadata = read_metadata(&path, &parsers).unwrap_or_else(|error| Metadata::error(error.to_string()));
+            let raw_json = if full { prepare_raw_json(&metadata, cancel) } else { Vec::new() };
+            (metadata, raw_json)
         });
     }
 
@@ -967,7 +1048,7 @@ impl App {
         let Some(path) = self.selected_path() else { return; };
         let store = Arc::clone(&self.meta_store);
         self.preview_requested = true;
-        self.preview_worker.submit(move |_| load_display_image(&path, &store));
+        self.preview_worker.submit(move |cancel| load_display_image(&path, &store, cancel));
         ctx.request_repaint();
     }
 
@@ -981,20 +1062,28 @@ impl App {
     /// display override and regenerates the thumbnail; original file untouched.
     fn rotate_selected(&mut self, steps_cw: u8, ctx: &EguiContext) {
         let Some(path) = self.selected_path() else { return; };
-        let next = (self.meta_store.display_orientation(&path) + steps_cw) % 4;
-        if let Err(error) = self.meta_store.set_orientation(&path, next) {
-            self.notice = Some(format!("Could not save orientation: {error}"));
-            return;
-        }
-        let thumb = self.config.thumb_path(&path);
-        self.notice = Some(match create_thumbnail(&path, &thumb, &self.meta_store) {
-            Ok(()) => {
-                self.stale_thumbnails.remove(&path);
-                format!("Orientation {next} (0–3, 90° CW steps)")
+        let saved = (|| -> Result<_> {
+            let stamp = source_stamp(&path)?;
+            let next = (self.meta_store.display_orientation_with_stamp(&path, stamp) + steps_cw) % 4;
+            self.meta_store.set_orientation_with_stamp(&path, next, stamp)?;
+            Ok((stamp, next))
+        })();
+        let (stamp, next) = match saved {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.notice = Some(format!("Could not save orientation: {error:#}"));
+                return;
             }
-            Err(error) => format!("Orientation saved, but thumbnail update failed: {error}"),
-        });
+        };
         self.thumb_cache.invalidate(&path);
+        let request = RotationThumbnail {
+            path, stamp, mode: self.config.thumbnails, root: self.config.thumbnail_folder.clone(),
+            store: Arc::clone(&self.meta_store),
+        };
+        self.notice = Some(match self.rotation_thumbnails.submit(request) {
+            Ok(()) => format!("Orientation {next} (0–3, 90° CW steps)"),
+            Err(error) => format!("Orientation saved, but thumbnail update failed: {error:#}"),
+        });
         self.film_view.reset();
         self.viewer_view.reset();
         self.invalidate_preview();
@@ -1003,7 +1092,7 @@ impl App {
 
     fn thumbnail(&mut self, index: usize) -> Option<TextureHandle> {
         let entry = &self.entries[index];
-        if self.stale_thumbnails.contains(&entry.path) { return None; }
+        if self.stale_thumbnails.contains(&entry.path) || self.rotation_thumbnails.contains(&entry.path) { return None; }
         self.thumb_cache.texture(&entry.path, || self.config.thumb_path_for_entry(entry))
     }
     fn recreate_thumbnails(&mut self) {
@@ -1022,16 +1111,6 @@ impl App {
         }
         self.start_cache_check(CacheCheckKind::Thumbs);
     }
-    fn queue_missing_metadata(&mut self) {
-        if self.metadata_job.is_some()
-            || self.thumbnail_job.is_some()
-            || self.cache_check_job.is_some()
-        {
-            return;
-        }
-        self.start_cache_check(CacheCheckKind::Meta);
-    }
-
     /// Scan for missing thumbs/meta off the UI thread (network stats are expensive).
     fn start_cache_check(&mut self, kind: CacheCheckKind) {
         if self.cache_check_job.is_some() {
@@ -1114,14 +1193,12 @@ impl App {
         let store = Arc::clone(&self.meta_store);
         let thumb_mode = self.config.thumbnails;
         let thumb_root = self.config.thumbnail_folder.clone();
+        let writer = self.thumbnail_writer.clone();
         std::thread::spawn(move || {
             for path in job_paths {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let dest = thumbnail_path_for(&path, thumb_mode, &thumb_root);
-                let result = match create_thumbnail(&path, &dest, &store) {
-                    Ok(()) => Ok(path),
+                let result = match writer.build(&path, thumb_mode, &thumb_root, &store, None, &cancel_flag) {
+                    Ok(true) => Ok(path),
+                    Ok(false) => break,
                     Err(error) => Err(ImageJobFailure { path, error }),
                 };
                 if sender.send(result).is_err() {
@@ -1152,41 +1229,40 @@ impl App {
     }
 
     /// Apply Config dialog values: save TOML, reopen metadata store if needed, refresh caches.
-    fn apply_config_draft(&mut self, draft: ConfigDraft) -> Result<()> {
-        let meta_changed = draft.metadata != self.config.metadata
-            || PathBuf::from(draft.metadata_db.trim()) != self.config.metadata_db;
-        let thumb_changed = draft.thumbnails != self.config.thumbnails
-            || PathBuf::from(draft.thumbnail_folder.trim()) != self.config.thumbnail_folder;
-
-        self.config.metadata = draft.metadata;
-        self.config.metadata_db = PathBuf::from(draft.metadata_db.trim());
-        if self.config.metadata_db.as_os_str().is_empty() {
-            self.config.metadata_db = default_metadata_db_path();
+    fn apply_config_draft(&mut self, draft: &ConfigDraft) -> Result<()> {
+        let mut config = self.config.clone();
+        if let Some(error) = &config.load_error { anyhow::bail!("{error}"); }
+        config.metadata = draft.metadata;
+        config.metadata_db = PathBuf::from(draft.metadata_db.trim());
+        if config.metadata_db.as_os_str().is_empty() {
+            config.metadata_db = default_metadata_db_path();
         }
-        self.config.thumbnails = draft.thumbnails;
-        self.config.thumbnail_folder = PathBuf::from(draft.thumbnail_folder.trim());
-        if self.config.thumbnail_folder.as_os_str().is_empty() {
-            self.config.thumbnail_folder = default_thumbnail_folder();
+        config.thumbnails = draft.thumbnails;
+        config.thumbnail_folder = PathBuf::from(draft.thumbnail_folder.trim());
+        if config.thumbnail_folder.as_os_str().is_empty() {
+            config.thumbnail_folder = default_thumbnail_folder();
         }
-        self.config.save()?;
+        let meta_changed = config.metadata != self.config.metadata || config.metadata_db != self.config.metadata_db;
+        let thumb_changed = config.thumbnails != self.config.thumbnails || config.thumbnail_folder != self.config.thumbnail_folder;
+        let store = meta_changed.then(|| MetaStore::open(config.metadata, config.metadata_db.clone()))
+            .transpose().context("opening metadata store")?;
+        config.save()?;
+        self.config = config;
 
-        if meta_changed {
-            match MetaStore::open(self.config.metadata, self.config.metadata_db.clone()) {
-                Ok(store) => {
-                    self.meta_store = Arc::new(store);
-                    self.queue_missing_metadata();
-                }
-                Err(error) => {
-                    self.notice = Some(format!("Could not open metadata store: {error}"));
-                    return Err(error);
-                }
+        if meta_changed || thumb_changed {
+            for entry in self.all_entries.iter().filter(|entry| self.rotation_thumbnails.contains(&entry.path)) {
+                self.stale_thumbnails.insert(entry.path.clone());
             }
+            self.rotation_thumbnails.cancel();
+            self.cancel_background_jobs();
+        }
+        if let Some(store) = store {
+            self.meta_store = Arc::new(store);
         }
         if thumb_changed {
-            if self.config.thumbnails == ThumbnailMode::Central {
-                let _ = fs::create_dir_all(&self.config.thumbnail_folder);
-            }
             self.thumb_cache.clear();
+        }
+        if meta_changed || thumb_changed {
             self.queue_missing_thumbnails();
         }
         self.notice = Some("Config saved".into());
@@ -1205,7 +1281,7 @@ impl App {
         }
         let (sender, receiver) = mpsc::channel();
         let job_paths = paths;
-        let parsers = self.parsers.clone();
+        let parsers = Arc::clone(&self.parsers);
         let generation = self.job_generation.load(Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::clone(&cancel);
@@ -1237,9 +1313,10 @@ impl App {
     }
     fn navigate(&mut self, direction: isize, ctx: &EguiContext) {
         if self.entries.is_empty() { return; }
-        let current = self.selected_index().unwrap_or(0) as isize;
         let last = self.entries.len() as isize - 1;
-        let target = (current + direction).clamp(0, last) as usize;
+        let target = self.selected_index().map_or(0, |current| {
+            (current as isize + direction).clamp(0, last) as usize
+        });
         self.jump_to(target, ctx);
     }
     fn jump_to(&mut self, index: usize, ctx: &EguiContext) {
@@ -1273,6 +1350,22 @@ impl App {
         self.load_folder();
         self.remember_folder();
     }
+    fn poll_rotation_thumbnails(&mut self) {
+        let entries = &self.all_entries;
+        let cache = &mut self.thumb_cache;
+        let stale = &mut self.stale_thumbnails;
+        let notice = &mut self.notice;
+        self.rotation_thumbnails.poll(|path, stamp, result| match result {
+            Ok(()) => {
+                cache.invalidate(&path);
+                if entries.iter().any(|entry| entry.path == path && (entry.mtime, entry.size) == stamp) {
+                    stale.remove(&path);
+                }
+            }
+            Err(error) => *notice = Some(format!("Orientation saved, but thumbnail update failed for {}: {error:#}", path.display())),
+        });
+    }
+
     fn poll_background_jobs(&mut self) {
         let current_gen = self.job_generation.load(Ordering::Relaxed);
         // Drop jobs cancelled by a folder switch (generation mismatch).
@@ -1407,23 +1500,35 @@ impl App {
     fn selected_path(&self) -> Option<PathBuf> {
         self.selected.as_ref().map(|selected| selected.path.clone())
     }
-    /// Queue an OS file drag (drop into ComfyUI to open a tab with embedded workflow).
-    fn queue_file_drag(&mut self, path: PathBuf) {
-        self.pending_file_drag = Some(path);
+    fn queue_file_drag(&mut self, paths: Vec<PathBuf>, ctx: &EguiContext) {
+        if !paths.is_empty() {
+            // Native drag-out takes over the pointer, including the release event.
+            ctx.stop_dragging();
+            self.pending_file_drag = paths;
+        }
     }
 
-    fn run_pending_file_drag(&mut self, frame: &eframe::Frame) {
-        let Some(path) = self.pending_file_drag.take() else { return; };
-        match file_drag::drag_file(frame, &path) {
-            // start_drag blocks until drop/cancel; success means the OS drag loop ran.
-            Ok(()) => self.notice = Some("If you dropped on ComfyUI, a new tab with the workflow should open.".into()),
-            Err(error) => self.notice = Some(error),
+    fn run_pending_file_drag(&mut self, ctx: &EguiContext) {
+        let paths = std::mem::take(&mut self.pending_file_drag);
+        if paths.is_empty() { return; }
+        match file_drag::drag_files(&paths) {
+            Ok(true) => self.start_folder_scan(),
+            Ok(false) => {}
+            Err(error) => self.notice = Some(format!("{error:#}")),
         }
+        ctx.request_repaint();
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Stop bulk work before the rotation worker flushes its saved edits.
+        self.cancel_background_jobs();
     }
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &EguiContext, frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &EguiContext, _frame: &mut eframe::Frame) {
         // Stop disk-heavy workers immediately so the window can close while jobs were running.
         if ctx.input(|input| input.viewport().close_requested()) {
             self.cancel_background_jobs();
@@ -1433,6 +1538,7 @@ impl eframe::App for App {
         self.ensure_folder_watch(ctx);
         self.poll_folder_changes(ctx);
         self.poll_background_jobs();
+        self.poll_rotation_thumbnails();
         self.thumb_cache.poll(ctx);
         if self.thumbnail_job.is_some()
             || self.metadata_job.is_some()
@@ -1443,14 +1549,24 @@ impl eframe::App for App {
         // Left/Right move the selection in both modes. Up/Down move by grid row
         // in Thumbnails only — Filmstrip keeps those keys for zoom.
         // Home/End jump to first/last. Arrow/Home/End also scroll the selection into view.
-        if ctx.input(|input| input.key_pressed(egui::Key::ArrowLeft)) { self.navigate(-1, ctx); }
-        if ctx.input(|input| input.key_pressed(egui::Key::ArrowRight)) { self.navigate(1, ctx); }
-        if ctx.input(|input| input.key_pressed(egui::Key::Home)) { self.jump_home(ctx); }
-        if ctx.input(|input| input.key_pressed(egui::Key::End)) { self.jump_end(ctx); }
-        if self.mode == Mode::Thumbnails {
-            let step = self.thumb_columns.max(1) as isize;
-            if ctx.input(|input| input.key_pressed(egui::Key::ArrowUp)) { self.navigate(-step, ctx); }
-            if ctx.input(|input| input.key_pressed(egui::Key::ArrowDown)) { self.navigate(step, ctx); }
+        let filter_edit_id = egui::Id::new("view-filter-text");
+        if !self.config_open && !ctx.memory(|memory| memory.has_focus(filter_edit_id)) {
+            if ctx.input(|input| input.key_pressed(egui::Key::ArrowLeft)) { self.navigate(-1, ctx); }
+            if ctx.input(|input| input.key_pressed(egui::Key::ArrowRight)) { self.navigate(1, ctx); }
+            if ctx.input(|input| input.key_pressed(egui::Key::Home)) { self.jump_home(ctx); }
+            if ctx.input(|input| input.key_pressed(egui::Key::End)) { self.jump_end(ctx); }
+            if self.mode == Mode::Thumbnails {
+                let step = self.thumb_columns.max(1) as isize;
+                if ctx.input(|input| input.key_pressed(egui::Key::ArrowUp)) { self.navigate(-step, ctx); }
+                if ctx.input(|input| input.key_pressed(egui::Key::ArrowDown)) { self.navigate(step, ctx); }
+                if !self.entries.is_empty()
+                    && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
+                {
+                    let primary = self.selected_index().unwrap_or(0);
+                    self.thumbnail_selection.select_all(&self.entries, primary);
+                    self.focus_selection(Some(primary));
+                }
+            }
         }
         // 3 = 90° CW, 2 = 90° CCW — filmstrip main view or separate viewer only.
         // Skip while a text field (e.g. Filter) wants the keyboard.
@@ -1537,6 +1653,7 @@ impl eframe::App for App {
                         ui.label("full text");
                         let edit = ui.add(
                             egui::TextEdit::singleline(&mut self.view_filter.volltext)
+                                .id(filter_edit_id)
                                 .desired_width(220.0)
                                 .hint_text("blue eyes"),
                         );
@@ -1713,8 +1830,8 @@ impl eframe::App for App {
         if self.viewer_open { viewer_ui(ctx, self); }
         if self.about_open { about_ui(ctx, self); }
         if self.config_open { config_ui(ctx, self); }
-        // OS drag blocks; run after the egui pass so we still have a valid window handle.
-        self.run_pending_file_drag(frame);
+        // A native drag runs its own message loop; do not enter it from a widget callback.
+        self.run_pending_file_drag(ctx);
     }
 }
 
@@ -1782,7 +1899,7 @@ fn thumbnails_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
         ui.label("Filtering images…");
     } else if app.view_filter.is_active() {
         ui.label(format!(
-            "{} of {} image(s) · double-click to open viewer · Shift+drag into ComfyUI",
+            "{} of {} image(s)",
             app.entries.len(),
             app.all_entries.len()
         ));
@@ -1793,11 +1910,9 @@ fn thumbnails_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
             );
         }
     } else {
-        ui.label(format!(
-            "{} image(s) · double-click to open viewer · Shift+drag into ComfyUI",
-            app.entries.len()
-        ));
+        ui.label(format!("{} image(s)", app.entries.len()));
     }
+    ui.weak(format!("{} selected · Ctrl/Shift+click to select · drag files out · double-click to open viewer", app.thumbnail_selection.len()));
     const TILE: f32 = 166.0;
     const COLUMN: f32 = 184.0;
     const ROW: f32 = 200.0;
@@ -1817,11 +1932,8 @@ fn thumbnails_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
             for index in start..(start + columns).min(count) {
                 let pos = origin + egui::vec2(((index - start) as f32) * COLUMN, row as f32 * ROW);
                 let rect = egui::Rect::from_min_size(pos, Vec2::splat(TILE));
-                thumbnail_slot(ui, app, ctx, index, rect);
-                ui.put(
-                    egui::Rect::from_min_size(pos + egui::vec2(0.0, TILE), egui::vec2(TILE, 20.0)),
-                    egui::Label::new(egui::RichText::new(&app.entries[index].name).small()).truncate(),
-                );
+                let caption = egui::Rect::from_min_size(pos + egui::vec2(0.0, TILE), egui::vec2(TILE, 20.0));
+                thumbnail_slot(ui, app, ctx, index, rect, Some(caption));
             }
         }
     });
@@ -1830,15 +1942,18 @@ fn thumbnails_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
 fn filmstrip_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
     if app.selected.is_none() && !app.entries.is_empty() { app.select(0, ctx); }
     app.ensure_selected_texture(ctx);
+    let handle_drag = app.selected.is_some() && file_drag_handle(ui);
     let image_height = (ui.available_height() - 195.0).max(100.0);
+    let mut image_drag = false;
     if let Some(t) = &app.image_texture {
-        if zoomable_image(ui, t, &mut app.film_view, Vec2::new(ui.available_width(), image_height), true) {
-            if let Some(path) = app.selected_path() { app.queue_file_drag(path); }
-        }
+        image_drag = zoomable_image(ui, t, &mut app.film_view, Vec2::new(ui.available_width(), image_height));
     } else {
         ui.allocate_ui(Vec2::new(ui.available_width(), image_height), |ui| {
             ui.centered_and_justified(|ui| { ui.label(app.preview_status()); });
         });
+    }
+    if (handle_drag || image_drag) && let Some(path) = app.selected_path() {
+        app.queue_file_drag(vec![path], ctx);
     }
     ui.separator();
     const TILE: f32 = 116.0;
@@ -1855,7 +1970,7 @@ fn filmstrip_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
         ui.set_min_size(egui::vec2(count as f32 * SLOT + margin, TILE));
         for index in visible_slots(viewport.min.x - margin, viewport.max.x - margin, SLOT, count) {
             let rect = egui::Rect::from_min_size(origin + egui::vec2(index as f32 * SLOT, 0.0), Vec2::splat(TILE));
-            thumbnail_slot(ui, app, ctx, index, rect);
+            thumbnail_slot(ui, app, ctx, index, rect, None);
         }
     });
 }
@@ -1879,18 +1994,26 @@ fn visible_slots(min: f32, max: f32, pitch: f32, count: usize) -> std::ops::Rang
     start..end
 }
 
-fn thumbnail_slot(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext, index: usize, rect: egui::Rect) {
+fn thumbnail_slot(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext, index: usize, rect: egui::Rect, caption: Option<egui::Rect>) {
     let entry = &app.entries[index];
-    let response = ui.interact(rect, ui.make_persistent_id(("thumbnail", &entry.path)), egui::Sense::click_and_drag());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ImageButton, true, &entry.name));
-    let response = response.on_hover_text("Shift+drag into ComfyUI to open the embedded workflow");
-    let selected = app.selected_index() == Some(index);
+    let hit_rect = caption.map_or(rect, |caption| rect.union(caption));
+    let response = ui.interact(hit_rect, ui.make_persistent_id(("thumbnail", &entry.path)), egui::Sense::click_and_drag());
+    let primary = app.selected_index() == Some(index);
+    let grid = app.mode == Mode::Thumbnails;
+    let selected = if grid { app.thumbnail_selection.contains(&entry.path) } else { primary };
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::ImageButton, true, selected, &entry.name));
+    let response = response.on_hover_text(if grid {
+        "Drag selected files into Explorer or another app. Ctrl+click toggles; Shift+click selects a range."
+    } else {
+        "Drag this file into Explorer or another app."
+    });
     let visuals = ui.style().interact(&response);
-    let (fill, stroke) = if selected {
+    let (fill, mut stroke) = if selected {
         (ui.visuals().selection.bg_fill, ui.visuals().selection.stroke)
     } else {
         (visuals.weak_bg_fill, visuals.bg_stroke)
     };
+    if primary && grid && app.thumbnail_selection.len() > 1 { stroke.width = stroke.width.max(2.0); }
     ui.painter().rect_filled(rect, 3.0, fill);
     if let Some(texture) = app.thumbnail(index) {
         let size = texture.size_vec2();
@@ -1902,16 +2025,19 @@ fn thumbnail_slot(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext, index: us
             egui::TextStyle::Body.resolve(ui.style()), visuals.text_color());
     }
     ui.painter().rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
+    if let Some(caption) = caption {
+        ui.put(caption, egui::Label::new(egui::RichText::new(&app.entries[index].name).small())
+            .truncate().sense(egui::Sense::hover()));
+    }
 
-    if response.clicked() || response.double_clicked() {
-        app.select(index, ctx);
-    }
-    if response.double_clicked() {
-        app.viewer_open = true;
-    }
-    if response.drag_started() && ui.input(|input| input.modifiers.shift) {
-        app.select(index, ctx);
-        if let Some(path) = app.selected_path() { app.queue_file_drag(path); }
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        app.drag_thumbnail(index, ctx);
+    } else if response.clicked() {
+        let modifiers = ui.input(|input| input.modifiers);
+        if grid { app.click_thumbnail(index, modifiers, ctx); } else { app.select(index, ctx); }
+        if response.double_clicked() && !modifiers.command && !modifiers.shift {
+            app.viewer_open = true;
+        }
     }
 }
 
@@ -1942,13 +2068,13 @@ fn viewer_ui(ctx: &EguiContext, app: &mut App) {
             }
             let texture = app.image_texture.clone();
             egui::CentralPanel::default().show(viewer_ctx, |ui| {
+                start_file_drag = app.selected.is_some() && file_drag_handle(ui);
                 if let Some(t) = &texture {
-                    if zoomable_image(ui, t, &mut app.viewer_view, ui.available_size(), true) {
-                        start_file_drag = true;
-                    }
+                    start_file_drag |= zoomable_image(ui, t, &mut app.viewer_view, ui.available_size());
                 } else {
                     ui.label(app.preview_status());
                 }
+                if start_file_drag { viewer_ctx.stop_dragging(); }
             });
         },
     );
@@ -1958,8 +2084,8 @@ fn viewer_ui(ctx: &EguiContext, app: &mut App) {
     } else if rotate_ccw {
         app.rotate_selected(3, ctx);
     }
-    if start_file_drag {
-        if let Some(path) = app.selected_path() { app.queue_file_drag(path); }
+    if start_file_drag && let Some(path) = app.selected_path() {
+        app.queue_file_drag(vec![path], ctx);
     }
     if close_requested { app.viewer_open = false; }
 }
@@ -2018,6 +2144,11 @@ fn config_ui(ctx: &EguiContext, app: &mut App) {
         .resizable(true)
         .default_size([520.0, 420.0])
         .show(ctx, |ui| {
+            if let Some(error) = &app.config.load_error {
+                ui.label(error);
+                ui.label("Correct the file and restart comruvi to edit settings.");
+                return;
+            }
             let Some(draft) = app.config_draft.as_mut() else { return; };
 
             ui.heading("Metadata storage");
@@ -2123,13 +2254,12 @@ fn config_ui(ctx: &EguiContext, app: &mut App) {
             draft.thumbnail_folder = default_thumbnail_folder().to_string_lossy().into_owned();
         }
     }
-    if save {
-        if let Some(draft) = app.config_draft.take() {
-            if app.apply_config_draft(draft).is_ok() {
-                open = false;
-            } else {
-                // Keep dialog open; draft reflects whatever was persisted / current config.
-                app.config_draft = Some(app.config.to_draft());
+    if save && let Some(draft) = app.config_draft.take() {
+        match app.apply_config_draft(&draft) {
+            Ok(()) => open = false,
+            Err(error) => {
+                app.notice = Some(format!("Could not save config: {error:#}"));
+                app.config_draft = Some(draft);
             }
         }
     }
@@ -2142,6 +2272,12 @@ fn config_ui(ctx: &EguiContext, app: &mut App) {
     }
 }
 
+fn file_drag_handle(ui: &mut egui::Ui) -> bool {
+    ui.add(egui::Button::new("Drag file").sense(egui::Sense::click_and_drag()))
+        .on_hover_text("Drag the original image to a folder or into an application such as ComfyUI")
+        .drag_started_by(egui::PointerButton::Primary)
+}
+
 /// Draw an image into a clipped viewport with independent zoom and pan state.
 /// `None` scale means "fit viewport"; `Some(1.0)` means original pixels.
 /// Returns true when Shift+drag should start an OS file drag-out (ComfyUI drop).
@@ -2150,12 +2286,8 @@ fn zoomable_image(
     texture: &TextureHandle,
     view: &mut ViewTransform,
     desired_size: Vec2,
-    allow_file_drag: bool,
 ) -> bool {
     let response = ui.allocate_response(desired_size, egui::Sense::drag());
-    if allow_file_drag {
-        response.clone().on_hover_text("Shift+drag to drop this file into ComfyUI");
-    }
     let source = texture.size_vec2();
     let fit = (response.rect.width() / source.x).min(response.rect.height() / source.y);
     if ui.input(|input| input.key_pressed(egui::Key::Num0)) { view.reset(); }
@@ -2167,8 +2299,8 @@ fn zoomable_image(
     if zoom_out || wheel < 0.0 { view.scale = Some(view.scale.unwrap_or(fit) / 1.15); }
     if let Some(scale) = view.scale { view.scale = Some(scale.clamp(0.02, 32.0)); }
     let shift = ui.input(|input| input.modifiers.shift);
-    let start_file_drag = allow_file_drag && shift && response.drag_started();
-    if response.dragged() && !shift { view.pan += response.drag_delta(); }
+    let start_file_drag = shift && response.drag_started_by(egui::PointerButton::Primary);
+    if response.dragged_by(egui::PointerButton::Primary) && !shift { view.pan += response.drag_delta(); }
     let scale = view.scale.unwrap_or(fit);
     let image_rect = egui::Rect::from_center_size(response.rect.center() + view.pan, source * scale);
     ui.painter().with_clip_rect(response.rect).image(texture.id(), image_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
@@ -2256,7 +2388,7 @@ fn metadata_ui(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
             if ui.button("Copy workflow").clicked() {
                 app.copy_selected_workflow();
             }
-            ui.label(egui::RichText::new("Shift+drag the thumbnail or image into ComfyUI to open the workflow.").small().weak());
+            ui.label(egui::RichText::new("Drag the thumbnail or the ‘Drag file’ handle into ComfyUI to open the workflow.").small().weak());
             ui.separator();
         }
     });
@@ -2322,6 +2454,13 @@ fn info_full_meta_split(ui: &mut egui::Ui, app: &mut App, ctx: &EguiContext) {
     );
 }
 
+fn prepare_raw_json(metadata: &Metadata, cancel: &Cancellation) -> RawJson {
+    metadata.raw.iter().take_while(|_| !cancel.is_cancelled()).map(|(key, value)| {
+        if key.starts_with("exif:") || key.starts_with("xmp:") { return None; }
+        serde_json::from_str(value).ok()
+    }).collect()
+}
+
 /// Raw embedded metadata for parser authoring: EXIF as key/value, PNG chunks as colored JSON.
 fn full_meta_ui(ui: &mut egui::Ui, app: &App) {
     let max_h = ui.available_height();
@@ -2342,10 +2481,15 @@ fn full_meta_ui(ui: &mut egui::Ui, app: &App) {
         .show(ui, |ui| {
             ui.set_max_width(panel_w);
             if app.metadata.raw.is_empty() {
-                ui.label("No embedded metadata found in this file.");
+                ui.label(if app.selection_meta_worker.is_busy() {
+                    "Loading metadata…"
+                } else {
+                    "No embedded metadata found in this file."
+                });
                 return;
             }
-            for (key, value) in &app.metadata.raw {
+            for (index, (key, value)) in app.metadata.raw.iter().enumerate() {
+                let parsed = app.raw_json.get(index).and_then(Option::as_ref);
                 let is_exif = key.starts_with("exif:");
                 let is_xmp = key.starts_with("xmp:");
                 let title = if is_exif {
@@ -2369,27 +2513,18 @@ fn full_meta_ui(ui: &mut egui::Ui, app: &App) {
                         ui.label(egui::RichText::new("PNG text").small().weak());
                     }
                     if ui.small_button("Copy").clicked() {
-                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(value) {
-                            if let Ok(pretty) = serde_json::to_string_pretty(&parsed) {
-                                copy(&pretty);
-                            } else {
-                                copy(value);
-                            }
-                        } else {
-                            copy(value);
-                        }
+                        let pretty = parsed.and_then(|parsed| serde_json::to_string_pretty(parsed).ok());
+                        copy(pretty.as_deref().unwrap_or(value));
                     }
                 });
-                if is_exif || is_xmp {
-                    ui.label(egui::RichText::new(value).monospace());
-                } else if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(value) {
+                if let Some(parsed) = parsed {
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(30, 30, 30))
                         .inner_margin(8.0)
                         .corner_radius(4.0)
                         .show(ui, |ui| {
                             ui.set_max_width(panel_w - 16.0);
-                            render_json_value(ui, &parsed, 0);
+                            render_json_value(ui, parsed, 0);
                         });
                 } else {
                     ui.label(egui::RichText::new(value).monospace());
@@ -2636,33 +2771,20 @@ fn folder_event_relevant(event: &Event, watched_folder: Option<&Path>) -> bool {
 
 fn is_image(p: &Path) -> bool { matches!(p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).as_deref(), Some("png" | "jpg" | "jpeg")) }
 
-/// Build a thumbnail using the display orientation (EXIF-derived or user-adjusted
-/// in the metadata store). Large camera JPEGs use the embedded Exif thumb when
-/// present — full Lanczos decode of 6000×4000 frames was multi-second in debug.
-fn create_thumbnail(source: &Path, destination: &Path, store: &MetaStore) -> Result<()> {
-    let quarters = store.display_orientation(source);
-    let img = jpeg_thumb::load_preview(source, THUMB_SIZE, quarters)
-        .with_context(|| format!("opening {}", source.display()))?;
-    if let Some(p) = destination.parent() { fs::create_dir_all(p)?; }
-    // Preview is already ≤ THUMB_SIZE; keep a final exact fit without Lanczos.
-    let img = if img.width() > THUMB_SIZE || img.height() > THUMB_SIZE {
-        img.thumbnail(THUMB_SIZE, THUMB_SIZE)
-    } else {
-        img
-    };
-    img.save_with_format(destination, image::ImageFormat::Png)?;
-    Ok(())
-}
-
-fn load_display_image(path: &Path, store: &MetaStore) -> Result<ColorImage> {
-    let img = open_with_quarters(path, store.display_orientation(path))?.to_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    Ok(ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
-}
-
-fn open_with_quarters(path: &Path, quarters: u8) -> Result<image::DynamicImage> {
-    let img = image::open(path)?;
-    Ok(apply_quarter_turns(img, quarters % 4))
+fn load_display_image(path: &Path, store: &MetaStore, cancel: &Cancellation) -> Result<Option<ColorImage>> {
+    if cancel.is_cancelled() { return Ok(None); }
+    let quarters = store.display_orientation(path);
+    if cancel.is_cancelled() { return Ok(None); }
+    // The image crate's blocking decode cannot be interrupted. Skip the pixel
+    // copies that would otherwise follow it when the selection has changed.
+    let image = image::open(path)?;
+    if cancel.is_cancelled() { return Ok(None); }
+    let image = apply_quarter_turns(image, quarters);
+    if cancel.is_cancelled() { return Ok(None); }
+    let rgba = image.into_rgba8();
+    if cancel.is_cancelled() { return Ok(None); }
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok(Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())))
 }
 
 /// Rotate `img` by `quarters` × 90° clockwise.
@@ -2673,6 +2795,82 @@ fn apply_quarter_turns(img: image::DynamicImage, quarters: u8) -> image::Dynamic
         2 => image::DynamicImage::ImageRgba8(imageops::rotate180(&img)),
         3 => image::DynamicImage::ImageRgba8(imageops::rotate270(&img)),
         _ => img,
+    }
+}
+
+#[cfg(test)]
+mod correction_tests {
+    use super::*;
+    use crate::test_fixtures::TempDir;
+
+    #[test]
+    fn config_roundtrip_keeps_installer_keys_and_toml_paths() {
+        let config = Config::from_toml(r#"
+            version = 0.16
+            parserdir = "C:\\Users\\Jane\\parsers" # installer-style escape
+            lastfolder = '\\server\share\folder=one'
+            quick1 = 'D:\bilder\eins'
+            quick8 = 'D:\bilder\zwei'
+            fontsize = 18
+            fonttype = "quoted \"font\""
+            thumbnails = "distributed"
+            metadata = "files"
+        "#).unwrap();
+        assert_eq!(config.parserdir, Path::new(r"C:\Users\Jane\parsers"));
+        assert_eq!(config.lastfolder.as_deref(), Some(Path::new(r"\\server\share\folder=one")));
+        assert_eq!(config.favorites, [Path::new(r"D:\bilder\eins"), Path::new(r"D:\bilder\zwei")]);
+        let serialized = config.to_toml().unwrap();
+        assert!(serialized.contains("quick0"));
+        assert!(serialized.contains("quick1"));
+        let reloaded = Config::from_toml(&serialized).unwrap();
+        assert_eq!(reloaded.parserdir, config.parserdir);
+        assert_eq!(reloaded.lastfolder, config.lastfolder);
+        assert_eq!(reloaded.favorites, config.favorites);
+        assert_eq!(reloaded.fontsize, 18);
+        assert_eq!(reloaded.fonttype, "quoted \"font\"");
+        assert_eq!(reloaded.thumbnails, ThumbnailMode::Distributed);
+        assert_eq!(reloaded.metadata, MetadataMode::Files);
+    }
+
+    #[test]
+    fn config_does_not_replace_malformed_settings() {
+        let dir = TempDir::new(&std::env::temp_dir());
+        for malformed in [b"lastfolder = \"unterminated".as_slice(), b"fontsize = false"] {
+            let path = dir.write("config.toml", malformed);
+            let mut config = Config::load(&path);
+            assert!(config.load_error.is_some());
+            config.lastfolder = Some(dir.path().into());
+            assert!(config.save_to(&path).is_err());
+            assert_eq!(fs::read(path).unwrap(), malformed);
+        }
+        let new_path = dir.path().join("new.toml");
+        let config = Config::load(&new_path);
+        config.save_to(&new_path).unwrap();
+        assert!(Config::load(&new_path).load_error.is_none());
+    }
+
+    #[test]
+    fn full_metadata_prepares_json_but_keeps_plain_values() {
+        let metadata = Metadata {
+            raw: vec![
+                ("workflow".into(), r#"{"title":"é"}"#.into()),
+                ("note".into(), "not JSON".into()),
+                ("exif:ISO".into(), "100".into()),
+            ],
+            ..Metadata::default()
+        };
+        let parsed = prepare_raw_json(&metadata, &Cancellation::default());
+        assert_eq!(parsed, vec![Some(serde_json::json!({"title": "é"})), None, None]);
+        assert!(prepare_raw_json(&metadata, &Cancellation::cancelled()).is_empty());
+    }
+
+    #[test]
+    fn cancelled_preview_does_not_try_to_open_source() {
+        let dir = TempDir::new(&std::env::temp_dir());
+        let path = dir.path().join("missing.png");
+        let store = MetaStore::open(MetadataMode::Files, dir.path().join("unused.sqlite")).unwrap();
+        assert!(load_display_image(&path, &store, &Cancellation::cancelled()).unwrap().is_none());
+        assert!(load_display_image(&path, &store, &Cancellation::default()).is_err());
     }
 }
 

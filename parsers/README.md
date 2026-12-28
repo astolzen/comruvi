@@ -56,6 +56,10 @@ Comments start with `#`. Keys are case-sensitive.
 | `chunk` | no (default `prompt`) | PNG text-chunk key used as the ComfyUI JSON graph |
 | `builtin` | no | After `[[field]]` rows, run a built-in helper (see below) |
 
+Node triggers and extraction read the same configured `chunk`. If you specify
+another key, it must contain a JSON object with the ComfyUI nodes; a missing or
+invalid custom chunk does not fall back to `prompt`.
+
 ---
 
 ## Triggers (`[[trigger]]`)

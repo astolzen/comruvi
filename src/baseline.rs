@@ -2,10 +2,10 @@
 use std::{env, fs, hint::black_box, io::Cursor, path::PathBuf, time::Instant};
 
 use crate::{
-    Cancellation, MetaStore, MetadataMode, create_thumbnail, load_display_image, load_parsers,
+    Cancellation, MetaStore, MetadataMode, load_display_image, load_parsers,
     meta_parsers::{png_text_chunks, read_png_text_chunks}, scan_images,
     test_fixtures::{TempDir, encode, exif_payload, jpeg_with_app1, png_with_chunks},
-    thumbnail_cache::decode_thumbnail,
+    thumbnail_cache::decode_thumbnail, thumbnail_jobs::write_thumbnail,
 };
 
 fn timed<T>(label: &str, run: impl FnOnce() -> T) -> T {
@@ -49,7 +49,8 @@ fn browsing_baseline() {
     let store = MetaStore::open(mode, local_cache.path().join("metadata.sqlite")).unwrap();
     let thumb = dir.path().join("first.png");
     timed("First thumbnail generate + decode (empty thumbnail cache)", || {
-        create_thumbnail(&entries[0].path, &thumb, &store).unwrap();
+        let source = &entries[0].path;
+        write_thumbnail(source, &thumb, store.display_orientation(source)).unwrap();
         black_box(decode_thumbnail(&thumb).unwrap());
     });
     timed("First thumbnail decode (existing thumbnail)", || { black_box(decode_thumbnail(&thumb).unwrap()); });
@@ -77,7 +78,7 @@ fn browsing_baseline() {
     let previews = entries.len().min(20);
     let started = Instant::now();
     for entry in &entries[..previews] {
-        black_box(load_display_image(&entry.path, &store).unwrap());
+        black_box(load_display_image(&entry.path, &store, &cancel).unwrap().unwrap());
     }
     eprintln!("Full preview decode + pixel conversion (mean of {previews}): {:.2} ms", started.elapsed().as_secs_f64() * 1000.0 / previews as f64);
 
